@@ -1,0 +1,53 @@
+import { BUILDS, BuildId, Resource } from '../sim/config';
+import { SimEvent } from '../sim/events';
+import { GameState } from '../sim/state';
+
+export const BUILD_NAMES: Record<BuildId, string> = {
+  operation: 'Mining operation',
+  operationExpansion: 'Operation expansion',
+  standaloneReactor: 'Standalone fusion reactor',
+  generalDrone: 'General drone',
+  extractorDrone: 'Extractor drone',
+  droneBay2: 'Drone bay 2', droneBay3: 'Drone bay 3',
+  cargo2: 'Cargo hold 2', cargo3: 'Cargo hold 3',
+  reactor2: 'Reactor 2', reactor3: 'Reactor 3',
+  sensors2: 'Sensors 2', sensors3: 'Sensors 3',
+  fabricator2: 'Fabricator 2', fabricator3: 'Fabricator 3',
+  computer2: 'Computer core 2',
+  copyHull: 'Copy: hull', copySystems: 'Copy: systems', copyImprint: 'Copy: mind imprint',
+};
+
+const RES_SHORT: Record<Resource, string> = { metals: 'M', volatiles: 'V', rare: 'R' };
+
+export function costText(id: BuildId): string {
+  const c = BUILDS[id].cost as Partial<Record<Resource, number>>;
+  return (['metals', 'volatiles', 'rare'] as Resource[])
+    .filter((r) => c[r])
+    .map((r) => `${c[r]}${RES_SHORT[r]}`)
+    .join(' ');
+}
+
+export function bodyName(state: GameState, id: string | null | undefined): string {
+  if (!id) return 'deep space';
+  return state.systems.flatMap((s) => s.bodies).find((b) => b.id === id)?.name ?? id;
+}
+
+function opBody(state: GameState, opId: string): string {
+  return bodyName(state, state.operations.find((o) => o.id === opId)?.bodyId);
+}
+
+/** One line per event for the log and digest; null for events not worth showing. */
+export function eventText(state: GameState, e: SimEvent): string | null {
+  switch (e.type) {
+    case 'build.finished': return `${BUILD_NAMES[e.buildId]} finished${e.bodyId ? ` at ${bodyName(state, e.bodyId)}` : ''}.`;
+    case 'scan.finished': return `${e.level === 2 ? 'Deep' : 'Surface'} scan of ${bodyName(state, e.bodyId)} complete.`;
+    case 'travel.finished': return `Arrived at ${bodyName(state, e.bodyId)}.`;
+    case 'drone.arrived': return `Drone ${e.droneId} arrived at the ${opBody(state, e.operationId)} operation.`;
+    case 'hold.full': return `Cargo hold full of ${e.resource}. Anything more is lost.`;
+    case 'body.depleted': return `${bodyName(state, e.bodyId)} has no ${e.resource} left.`;
+    case 'operation.unpowered': return `The ${opBody(state, e.operationId)} operation lost power.`;
+    case 'operation.powered': return `The ${opBody(state, e.operationId)} operation has power again.`;
+    case 'copy.finished': return 'The copy is complete. There are two of us now.';
+    case 'job.started': return null;
+  }
+}

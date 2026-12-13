@@ -6,7 +6,7 @@ describe('pacing bot', () => {
     for (const seed of [1, 2, 3]) {
       const r = playRun(seed, [8, 12, 17, 21]);
       expect(r.finishedHours).not.toBeNull();
-      // Current tuning lands at about 45 hours; the spec target is under review.
+      // Spec target: 40 to 48 hours on 4 check-ins a day.
       expect(r.finishedHours!).toBeLessThan(50);
     }
   });

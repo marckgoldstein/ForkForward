@@ -1,7 +1,9 @@
 import { BodyType, BuildId, Resource, START } from './config';
+import { SimEvent } from './events';
 import { nextRandom } from './rng';
 
 export const SAVE_VERSION = 1;
+export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
 export type ScanLevel = 0 | 1 | 2;
@@ -94,6 +96,8 @@ export interface GameState {
   /** Counter for new ids (jobs, drones, operations). */
   nextId: number;
   stats: { lostToCap: Record<Resource, number> };
+  /** Recent simulation events, newest last, capped (see HISTORY_LIMIT). */
+  history: SimEvent[];
   log: { time: number; entryId: number; text: string }[];
   telemetry: { time: number; kind: string; data: Record<string, unknown> }[];
 }
@@ -161,6 +165,7 @@ export function newGame(seed: number, nowReal: number): GameState {
     jobs: [],
     nextId: 100,
     stats: { lostToCap: { metals: 0, volatiles: 0, rare: 0 } },
+    history: [],
     log: [],
     telemetry: [],
   };
