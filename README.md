@@ -1,4 +1,4 @@
-# Replicant game (working title)
+# Fork Forward (working title)
 
 A casual, mostly passive 4X about a self-replicating probe mind. This repo holds the POCs; each one isolates one system.
 
