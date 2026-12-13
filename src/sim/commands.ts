@@ -51,7 +51,8 @@ export function apply(state: GameState, cmd: Command): Result {
       const stage = COPY_STAGE[cmd.buildId];
       if (stage) {
         if (r.components.fabricator < 2) return fail('Needs Fabricator level 2');
-        if (r.copyStage !== stage - 1 || queued.some((b) => COPY_STAGE[b])) return fail('Copy stages must be built in order');
+        const queuedStages = queued.filter((q) => COPY_STAGE[q]).length;
+        if (r.copyStage + queuedStages !== stage - 1) return fail('Copy stages must be built in order');
       }
       if (cmd.buildId === 'extractorDrone' && r.components.sensors < 2) return fail('Needs Sensors level 2');
       if (cmd.buildId === 'generalDrone' || cmd.buildId === 'extractorDrone') {

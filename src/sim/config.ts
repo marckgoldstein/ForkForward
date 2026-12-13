@@ -20,7 +20,7 @@ export const CLOCK = {
 
 export const START = {
   generalDrones: 1,
-  stock: { metals: 150, volatiles: 60, rare: 0 },
+  stock: { metals: 300, volatiles: 120, rare: 0 },
   framejackCharge: 0,
 } as const;
 
@@ -31,7 +31,7 @@ export const COMPONENTS = {
   droneBay: { maxDrones: [2, 4, 6] },
   fabricator: { speed: [1, 1.5, 2] },
   sensors: { levels: 3 },
-  cargo: { cap: [250, 600, 1500] },
+  cargo: { cap: [600, 1500, 4000] },
   computer: { framejackCap: [4, 8] },
 } as const;
 
@@ -42,11 +42,11 @@ export type BodyType = 'rocky' | 'belt' | 'gas' | 'icy' | 'dwarf';
 
 /** Per drone, per real hour. Rare requires a deep scan of the body. */
 export const MINING_RATES: Record<BodyType, { general: Record<Resource, number>; extractorRare: number }> = {
-  rocky: { general: { metals: 25, volatiles: 0, rare: 0 }, extractorRare: 0 },
-  belt: { general: { metals: 25, volatiles: 0, rare: 0.5 }, extractorRare: 2 },
-  gas: { general: { metals: 0, volatiles: 20, rare: 0 }, extractorRare: 0 },
-  icy: { general: { metals: 0, volatiles: 20, rare: 0 }, extractorRare: 0 },
-  dwarf: { general: { metals: 10, volatiles: 5, rare: 1 }, extractorRare: 4 },
+  rocky: { general: { metals: 40, volatiles: 0, rare: 0 }, extractorRare: 0 },
+  belt: { general: { metals: 40, volatiles: 0, rare: 1.5 }, extractorRare: 4 },
+  gas: { general: { metals: 0, volatiles: 30, rare: 0 }, extractorRare: 0 },
+  icy: { general: { metals: 0, volatiles: 30, rare: 0 }, extractorRare: 0 },
+  dwarf: { general: { metals: 15, volatiles: 5, rare: 3 }, extractorRare: 8 },
 };
 
 export const SCAN_TIME = { surface: 10 * MIN, deep: 30 * MIN } as const;
@@ -56,9 +56,9 @@ export const TRAVEL_TIME = { near: 10 * MIN, mid: 22 * MIN, far: 32 * MIN, veryF
 export interface BuildDef { cost: Cost; timeMs: number }
 
 export const BUILDS = {
-  operation: { cost: { metals: 80, volatiles: 20 }, timeMs: 30 * MIN },
+  operation: { cost: { metals: 100 }, timeMs: 10 * MIN },
   operationExpansion: { cost: { metals: 150, volatiles: 30 }, timeMs: 1 * HOUR },
-  standaloneReactor: { cost: { metals: 150, volatiles: 60 }, timeMs: 1.5 * HOUR },
+  standaloneReactor: { cost: { metals: 100, volatiles: 40 }, timeMs: 1.5 * HOUR },
   generalDrone: { cost: { metals: 60, volatiles: 20 }, timeMs: 30 * MIN },
   extractorDrone: { cost: { metals: 120, volatiles: 40, rare: 5 }, timeMs: 1 * HOUR },
   droneBay2: { cost: { metals: 120, volatiles: 30 }, timeMs: 1 * HOUR },
@@ -67,14 +67,14 @@ export const BUILDS = {
   cargo3: { cost: { metals: 500, volatiles: 100, rare: 10 }, timeMs: 3 * HOUR },
   reactor2: { cost: { metals: 180, volatiles: 60 }, timeMs: 1.5 * HOUR },
   reactor3: { cost: { metals: 400, volatiles: 120, rare: 15 }, timeMs: 3 * HOUR },
-  sensors2: { cost: { metals: 150, volatiles: 30 }, timeMs: 1 * HOUR },
+  sensors2: { cost: { metals: 100, volatiles: 30 }, timeMs: 1 * HOUR },
   sensors3: { cost: { metals: 300, volatiles: 60, rare: 15 }, timeMs: 2 * HOUR },
-  fabricator2: { cost: { metals: 250, volatiles: 50, rare: 10 }, timeMs: 2 * HOUR },
+  fabricator2: { cost: { metals: 250, volatiles: 50, rare: 10 }, timeMs: 1.5 * HOUR },
   fabricator3: { cost: { metals: 500, volatiles: 100, rare: 25 }, timeMs: 4 * HOUR },
   computer2: { cost: { metals: 120, volatiles: 20, rare: 10 }, timeMs: 1 * HOUR },
-  copyHull: { cost: { metals: 450 }, timeMs: 3 * HOUR },
-  copySystems: { cost: { volatiles: 150, rare: 30 }, timeMs: 3 * HOUR },
-  copyImprint: { cost: { rare: 30 }, timeMs: 2 * HOUR },
+  copyHull: { cost: { metals: 450 }, timeMs: 2 * HOUR },
+  copySystems: { cost: { volatiles: 150, rare: 30 }, timeMs: 2 * HOUR },
+  copyImprint: { cost: { rare: 30 }, timeMs: 1 * HOUR },
 } as const satisfies Record<string, BuildDef>;
 
 export type BuildId = keyof typeof BUILDS;

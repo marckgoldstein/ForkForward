@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "pacing": "vite-node scripts/pacing.ts"
   },
   "devDependencies": {
     "typescript": "^5.9.3",

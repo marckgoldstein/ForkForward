@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { HOUR, MIN } from './config';
+import { BUILDS, COMPONENTS, HOUR, MIN, MINING_RATES, START } from './config';
+
+const ROCKY = MINING_RATES.rocky.general.metals;
 import { apply, Command } from './commands';
 import { advance, catchUp } from './sim';
 import { GameState, newGame } from './state';
@@ -24,18 +26,18 @@ describe('operations and mining', () => {
   it('builds an operation where the ship is and pays for it up front', () => {
     const s = newGame(4471, 0);
     ok(s, { type: 'queueBuild', replicantId: R, buildId: 'operation' });
-    expect(stock(s)).toMatchObject({ metals: 70, volatiles: 40 });
+    expect(stock(s)).toMatchObject({ metals: START.stock.metals - BUILDS.operation.cost.metals, volatiles: START.stock.volatiles });
     advance(s, 30 * MIN);
     expect(s.operations).toHaveLength(1);
     expect(s.operations[0]!.bodyId).toBe('b1');
   });
 
-  it('a general drone on a rocky planet mines 25 metals per hour while the ship powers it', () => {
+  it('a general drone on a rocky planet mines at the configured rate while the ship powers it', () => {
     const s = withMiningOp();
     expect(s.drones[0]!.state).toBe('mining');
     const before = stock(s).metals;
     advance(s, s.clock.simTimeMs + 2 * HOUR);
-    expect(stock(s).metals - before).toBeCloseTo(50);
+    expect(stock(s).metals - before).toBeCloseTo(2 * ROCKY);
   });
 
   it('stops mining when the ship leaves an operation with no reactor', () => {
@@ -51,8 +53,7 @@ describe('operations and mining', () => {
 
   it('keeps mining on a standalone reactor after the ship leaves', () => {
     const s = withMiningOp();
-    advance(s, s.clock.simTimeMs + 6 * HOUR); // mine enough for a reactor (150M, 60V needs volatiles)
-    stock(s).volatiles = 100; // volatiles come from another body; give them for this test
+    Object.assign(stock(s), { metals: 200, volatiles: 100 });
     ok(s, { type: 'queueBuild', replicantId: R, buildId: 'standaloneReactor', operationId: s.operations[0]!.id });
     advance(s, s.clock.simTimeMs + 1.5 * HOUR);
     expect(s.operations[0]!.reactors).toBe(1);
@@ -60,7 +61,7 @@ describe('operations and mining', () => {
     const before = stock(s).metals;
     advance(s, s.clock.simTimeMs + 2 * HOUR);
     expect(s.drones[0]!.state).toBe('mining');
-    expect(stock(s).metals - before).toBeCloseTo(50);
+    expect(stock(s).metals - before).toBeCloseTo(2 * ROCKY);
   });
 
   it('when power runs short the newest drone waits instead of failing silently', () => {
@@ -80,7 +81,7 @@ describe('operations and mining', () => {
   it('never fills the pool past the cargo cap and counts what was lost', () => {
     const s = withMiningOp();
     const events = advance(s, s.clock.simTimeMs + 20 * HOUR);
-    expect(stock(s).metals).toBe(250);
+    expect(stock(s).metals).toBe(COMPONENTS.cargo.cap[0]);
     expect(s.stats.lostToCap.metals).toBeGreaterThan(0);
     expect(events.some((e) => e.type === 'hold.full' && e.resource === 'metals')).toBe(true);
   });
@@ -92,14 +93,17 @@ describe('operations and mining', () => {
     expect(stock(s).rare).toBe(0);
     s.systems[0]!.bodies[0]!.scanLevel = 2;
     advance(s, s.clock.simTimeMs + HOUR);
-    expect(stock(s).rare).toBeCloseTo(1);
+    expect(stock(s).rare).toBeCloseTo(MINING_RATES.dwarf.general.rare);
   });
 });
 
 describe('builds and rules', () => {
   it('rejects what the player cannot afford or has not unlocked', () => {
     const s = newGame(4471, 0);
-    expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'cargo2' })).toMatchObject({ ok: false });
+    expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'cargo3' })).toEqual({ ok: false, error: 'Needs the previous level first' });
+    stock(s).metals = 0;
+    expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'cargo2' })).toEqual({ ok: false, error: 'Not enough resources' });
+    stock(s).metals = START.stock.metals;
     expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'copyHull' })).toEqual({ ok: false, error: 'Needs Fabricator level 2' });
     expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'extractorDrone' })).toEqual({ ok: false, error: 'Needs Sensors level 2' });
     expect(apply(s, { type: 'scan', replicantId: R, bodyId: 'b3', level: 1 })).toEqual({ ok: false, error: 'The ship must be orbiting that body' });
@@ -123,13 +127,13 @@ describe('builds and rules', () => {
     ship(s).components.fabricator = 2;
     ship(s).components.cargo = 2;
     Object.assign(stock(s), { metals: 500, volatiles: 200, rare: 100 });
+    expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'copySystems' })).toEqual({ ok: false, error: 'Copy stages must be built in order' });
     ok(s, { type: 'queueBuild', replicantId: R, buildId: 'copyHull' });
-    expect(apply(s, { type: 'queueBuild', replicantId: R, buildId: 'copySystems' })).toMatchObject({ ok: false });
-    advance(s, 2 * HOUR); // 3h at 1.5x
     ok(s, { type: 'queueBuild', replicantId: R, buildId: 'copySystems' });
-    advance(s, 4 * HOUR);
     ok(s, { type: 'queueBuild', replicantId: R, buildId: 'copyImprint' });
-    const events = advance(s, 6 * HOUR);
+    const total = (BUILDS.copyHull.timeMs + BUILDS.copySystems.timeMs + BUILDS.copyImprint.timeMs) / COMPONENTS.fabricator.speed[1];
+    expect(advance(s, total - 1).some((e) => e.type === 'copy.finished')).toBe(false);
+    const events = advance(s, total);
     expect(ship(s).copyStage).toBe(3);
     expect(events.some((e) => e.type === 'copy.finished')).toBe(true);
   });
