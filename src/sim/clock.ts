@@ -15,7 +15,7 @@ export function offlineSimMs(awayMs: number): number {
 export function gameDate(simMs: number): { year: number; week: number } {
   const days = (simMs / MIN) * CLOCK.gameDaysPerRealMinute;
   const year = CLOCK.startYear + Math.floor(days / 365);
-  const week = Math.floor((days % 365) / 7) + 1;
+  const week = Math.min(52, Math.floor((days % 365) / 7) + 1);
   return { year, week };
 }
 

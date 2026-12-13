@@ -1,12 +1,13 @@
 import { BUILDS, BuildId, Cost, Resource, SCAN_TIME, TRAVEL_TIME } from './config';
-import { Distance, GameState, JobPayload } from './state';
+import { Distance, DroneDirective, GameState, JobPayload } from './state';
 import { RESOURCES, body, maxDrones, newId, replicant, system } from './sim';
 
 export type Command =
   | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string }
   | { type: 'scan'; replicantId: string; bodyId: string; level: 1 | 2 }
   | { type: 'travel'; replicantId: string; bodyId: string }
-  | { type: 'assignDrone'; droneId: string; operationId: string | null };
+  | { type: 'assignDrone'; droneId: string; operationId: string | null }
+  | { type: 'setDirective'; droneId: string; directive: DroneDirective };
 
 export type Result = { ok: true } | { ok: false; error: string };
 
@@ -43,6 +44,8 @@ export function apply(state: GameState, cmd: Command): Result {
       const def = BUILDS[cmd.buildId];
       const queued = state.jobs.filter((j) => j.ownerId === r.id && j.payload.kind === 'build').map((j) => (j.payload as { buildId: BuildId }).buildId);
 
+      // "Wait for me" mode: no build queue, one build at a time.
+      if (!state.settings.directivesOn && queued.length > 0) return fail('Wait-for-me mode: one build at a time');
       const path = UPGRADE_PATH[cmd.buildId];
       if (path) {
         if (r.components[path[0]] !== path[1]) return fail('Needs the previous level first');
@@ -99,6 +102,12 @@ export function apply(state: GameState, cmd: Command): Result {
         return fail('Finish the current trip or scan first');
       }
       queueJob(state, r.id, travelTime(b.distance), { kind: 'travel', toBodyId: b.id });
+      return { ok: true };
+    }
+    case 'setDirective': {
+      const d = state.drones.find((x) => x.id === cmd.droneId);
+      if (!d) return fail('No such drone');
+      d.directive = cmd.directive;
       return { ok: true };
     }
     case 'assignDrone': {

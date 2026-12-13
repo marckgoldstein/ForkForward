@@ -1,11 +1,17 @@
-import { BUILDS, BuildId, Resource, SCAN_TIME } from '../sim/config';
+import { BUILDS, BuildId, COMPONENTS, Resource, SCAN_TIME } from '../sim/config';
 import { formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
-import { cargoCap, catchUp, fabricatorSpeed, maxDrones } from '../sim/sim';
+import { cargoCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
 import { GameState, HISTORY_LIMIT, SAVE_VERSION, newGame } from '../sim/state';
 import { BUILD_NAMES, bodyName, costText, eventText } from './text';
 import { Digest, Screen, digest, needsYou, power } from './view-model';
+import { narrate } from './narrator';
+import { download, record } from './telemetry';
+
+const SURVEY_AFTER_MS = 2 * 60_000;
+const SURVEY_QUESTIONS = ['Did you know what to do?', 'Did it feel worth checking in?', 'Was it fun or funny?'];
+type LogFilter = 'all' | 'log' | 'events';
 
 const SAVE_KEY = 'forkforward.save';
 const AWAY_FOR_DIGEST_MS = 5 * 60_000;
@@ -13,24 +19,34 @@ const R = 'r1';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-interface UiState { screen: Screen; selectedBody: string | null; digest: Digest | null; flash: string | null }
+interface UiState { screen: Screen; selectedBody: string | null; digest: Digest | null; flash: string | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean }
 
 export class App {
   private state: GameState;
-  private ui: UiState = { screen: 'bridge', selectedBody: null, digest: null, flash: null };
+  private ui: UiState = { screen: 'bridge', selectedBody: null, digest: null, flash: null, logFilter: 'all', survey: {}, surveyDone: false };
+  private sessionStart = 0;
 
   constructor(private root: HTMLElement, private now: () => number = Date.now) {
     const loaded = this.load();
     this.state = loaded ?? newGame(Math.floor(Math.random() * 2 ** 31), this.now());
+    this.sessionStart = this.now();
+    let away = 0;
     if (loaded) {
       const before = structuredClone(this.state);
-      const away = this.now() - this.state.clock.lastSeenReal;
-      const events = this.step();
+      away = this.now() - this.state.clock.lastSeenReal;
+      const events = this.step({ awayMs: away });
       if (away >= AWAY_FOR_DIGEST_MS) this.ui.digest = digest(before, this.state, events, away);
+    } else {
+      this.step();
     }
+    record(this.state, 'session.start', { awayMs: away, newGame: !loaded }, this.now());
     this.ui.selectedBody = this.state.replicants[0]!.location;
     root.addEventListener('click', (e) => this.onClick(e));
-    setInterval(() => { this.step(); this.render(); }, 1000);
+    setInterval(() => {
+      this.step();
+      // Don't redraw under the player's cursor while they type in the survey.
+      if (!(document.activeElement instanceof HTMLTextAreaElement)) this.render();
+    }, 1000);
     setInterval(() => this.save(), 30_000);
     addEventListener('pagehide', () => this.save());
     this.save();
@@ -49,6 +65,8 @@ export class App {
         return null;
       }
       s.history ??= [];
+      s.stats.droneHours ??= { working: 0, idle: 0 };
+      s.framejack ??= null;
       return s;
     } catch {
       return null;
@@ -59,19 +77,26 @@ export class App {
     localStorage.setItem(SAVE_KEY, JSON.stringify(this.state));
   }
 
-  private step(): SimEvent[] {
+  private step(ctx: { awayMs?: number } = {}): SimEvent[] {
     const events = catchUp(this.state, this.now());
+    this.afterEvents(events, ctx);
+    return events;
+  }
+
+  private afterEvents(events: SimEvent[], ctx: { awayMs?: number } = {}): void {
+    narrate(this.state, events, ctx);
+    if (events.some((e) => e.type === 'copy.finished')) record(this.state, 'milestone', { name: 'first copy' }, this.now());
     if (events.length) {
       this.state.history.push(...events.filter((e) => e.type !== 'job.started'));
       if (this.state.history.length > HISTORY_LIMIT) this.state.history.splice(0, this.state.history.length - HISTORY_LIMIT);
     }
-    return events;
   }
 
   private run(cmd: Command): void {
     this.step();
     const res = apply(this.state, cmd);
     this.ui.flash = res.ok ? null : res.error;
+    record(this.state, 'command', { ...cmd, ok: res.ok, error: res.ok ? undefined : res.error }, this.now());
     this.step(); // let queued jobs start right away
     this.save();
     this.render();
@@ -86,7 +111,39 @@ export class App {
     const arg = el.dataset.arg ?? '';
     const [a, b] = arg.split('|');
     switch (act) {
-      case 'screen': this.ui.screen = a as Screen; if (b) this.ui.selectedBody = b; this.ui.flash = null; break;
+      case 'screen':
+        if (el.closest('.digest')) { record(this.state, 'digest.fix', { to: a }, this.now()); this.ui.digest = null; }
+        this.ui.screen = a as Screen; if (b) this.ui.selectedBody = b; this.ui.flash = null;
+        record(this.state, 'screen', { screen: a }, this.now());
+        break;
+      case 'filter': this.ui.logFilter = a as LogFilter; break;
+      case 'framejack': {
+        this.step();
+        const ev = startFramejack(this.state, this.now());
+        this.afterEvents(ev);
+        record(this.state, 'framejack', { ok: ev.length > 0 }, this.now());
+        this.save();
+        break;
+      }
+      case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b as 'keepMining' | 'moveWhenDepleted' });
+      case 'setting': {
+        const key = a as 'directivesOn' | 'framejackingOn';
+        this.state.settings[key] = !this.state.settings[key];
+        record(this.state, 'setting', { [key]: this.state.settings[key] }, this.now());
+        this.save();
+        break;
+      }
+      case 'survey': this.ui.survey[Number(a)] = Number(b); break;
+      case 'survey-submit':
+      case 'survey-skip': {
+        const note = (this.root.querySelector('#survey-note') as HTMLTextAreaElement | null)?.value ?? '';
+        record(this.state, 'survey', act === 'survey-skip' ? { skipped: true } : { answers: this.ui.survey, note }, this.now());
+        this.ui.surveyDone = true;
+        this.save();
+        break;
+      }
+      case 'export-save': download(`forkforward-save-${new Date(this.now()).toISOString().slice(0, 10)}.json`, this.state); break;
+      case 'export-telemetry': download(`forkforward-telemetry-${new Date(this.now()).toISOString().slice(0, 10)}.json`, { stats: this.state.stats, settings: this.state.settings, telemetry: this.state.telemetry }); break;
       case 'select': this.ui.selectedBody = a!; break;
       case 'dismiss': this.ui.digest = null; break;
       case 'build': return this.run({ type: 'queueBuild', replicantId: R, buildId: a as BuildId, operationId: b || undefined });
@@ -97,7 +154,8 @@ export class App {
         if (!confirm('Start a new game? This deletes your current save.')) return;
         localStorage.removeItem(SAVE_KEY);
         this.state = newGame(Math.floor(Math.random() * 2 ** 31), this.now());
-        this.ui = { screen: 'bridge', selectedBody: this.state.replicants[0]!.location, digest: null, flash: null };
+        this.ui = { screen: 'bridge', selectedBody: this.state.replicants[0]!.location, digest: null, flash: null, logFilter: 'all', survey: {}, surveyDone: false };
+        this.step();
         this.save();
         break;
     }
@@ -137,9 +195,13 @@ export class App {
       const v = Math.floor(st[k]);
       return `<span class="${v >= cap ? 'full' : ''}">${label} ${v}/${cap}</span>`;
     };
+    const fjCap = COMPONENTS.computer.framejackCap.at(r.components.computer - 1) ?? 0;
+    const fj = !s.settings.framejackingOn ? '' : s.framejack
+      ? ` · <span class="fj">FRAMEJACKING 3x (${formatDuration(s.framejack.endReal - this.now())} left)</span>`
+      : ` · Framejack ${Math.floor(r.framejackCharge)}/${fjCap} ${this.btn('Engage', 'framejack', '', r.framejackCharge < 1)}`;
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
     return `<header>
-      <div><b>${esc(r.name.toUpperCase())}</b> · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}</div>
+      <div><b>${esc(r.name.toUpperCase())}</b> · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
       <div>${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}</div>
       <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('log', 'Log')}</nav>
     </header>`;
@@ -170,17 +232,32 @@ export class App {
 
   private bridge(): string {
     const s = this.state;
-    const recent = s.history.slice(-8).reverse().map((e) => this.historyLine(e)).filter(Boolean).join('');
+    const recent = this.timeline().slice(0, 8).map((t) => this.timelineLine(t)).join('');
     const mining = s.drones.filter((d) => d.state === 'mining').length;
     return `<h2>Needs you</h2>${this.needsList()}
       <h2>Jobs</h2>${this.jobRows()}
       <p>Drones: ${s.drones.length}/${maxDrones(s.replicants[0]!)}, ${mining} mining · Operations: ${s.operations.length}</p>
-      <h2>Recent</h2>${recent ? `<ul class="log">${recent}</ul>` : '<p class="quiet">Nothing yet.</p>'}`;
+      <h2>Recent</h2>${recent ? `<ul class="log">${recent}</ul>` : '<p class="quiet">Nothing yet.</p>'}
+      ${this.surveyView()}`;
   }
 
-  private historyLine(e: SimEvent): string {
-    const t = eventText(this.state, e);
-    return t ? `<li><span class="quiet">${formatGameDate(e.time)}</span> ${esc(t)}</li>` : '';
+  private timeline(filter: LogFilter = 'all'): { time: number; text: string; kind: 'log' | 'event' }[] {
+    const items: { time: number; text: string; kind: 'log' | 'event' }[] = [];
+    if (filter !== 'events') for (const l of this.state.log) items.push({ time: l.time, text: l.text, kind: 'log' });
+    if (filter !== 'log') for (const e of this.state.history) { const t = eventText(this.state, e); if (t) items.push({ time: e.time, text: t, kind: 'event' }); }
+    return items.sort((a, b) => b.time - a.time);
+  }
+
+  private timelineLine(t: { time: number; text: string; kind: 'log' | 'event' }): string {
+    return `<li class="${t.kind}"><span class="quiet">${formatGameDate(t.time)}</span> ${esc(t.text)}</li>`;
+  }
+
+  private surveyView(): string {
+    if (this.ui.surveyDone || this.ui.digest || this.now() - this.sessionStart < SURVEY_AFTER_MS) return '';
+    const rows = SURVEY_QUESTIONS.map((q, i) => `<div>${esc(q)} ${[1, 2, 3, 4, 5].map((v) => `<button class="${this.ui.survey[i] === v ? 'on' : ''}" data-act="survey" data-arg="${i}|${v}">${v}</button>`).join('')}</div>`).join('');
+    return `<div class="survey"><h3>Quick check-in survey (1 = no, 5 = very)</h3>${rows}
+      <textarea id="survey-note" rows="2" placeholder="Anything else? (optional)"></textarea>
+      <div>${this.btn('Submit', 'survey-submit', '', Object.keys(this.ui.survey).length < SURVEY_QUESTIONS.length)} ${this.btn('Skip', 'survey-skip')}</div></div>`;
   }
 
   private ship(): string {
@@ -266,16 +343,30 @@ export class App {
       const op = s.operations.find((o) => o.id === d.operationId);
       const where = op ? bodyName(s, op.bodyId) : '-';
       const targets = s.operations.filter((o) => o.id !== d.operationId).map((o) => this.btn(`→ ${bodyName(s, o.bodyId)}`, 'assign', `${d.id}|${o.id}`)).join(' ');
+      const dir = d.directive === 'moveWhenDepleted'
+        ? this.btn('move when empty', 'directive', `${d.id}|keepMining`)
+        : this.btn('stay put', 'directive', `${d.id}|moveWhenDepleted`);
       return `<tr><td>${d.id}</td><td>${d.kind}</td><td>${where}</td><td class="${d.state === 'unpowered' || d.state === 'idle' ? 'warn' : ''}">${d.state}</td>
-        <td>${targets} ${op ? this.btn('Unassign', 'assign', `${d.id}|none`) : ''}</td></tr>`;
+        <td>${dir}</td><td>${targets} ${op ? this.btn('Unassign', 'assign', `${d.id}|none`) : ''}</td></tr>`;
     });
-    return `<h3>Drones</h3><table><tr><th>Drone</th><th>Kind</th><th>At</th><th>State</th><th>Send to</th></tr>${rows.join('')}</table>`;
+    return `<h3>Drones</h3><table><tr><th>Drone</th><th>Kind</th><th>At</th><th>State</th><th>Directive</th><th>Send to</th></tr>${rows.join('')}</table>
+      ${this.state.settings.directivesOn ? '' : '<p class="quiet">Wait-for-me mode: directives are off.</p>'}`;
   }
 
   private log(): string {
-    const lines = this.state.history.slice().reverse().map((e) => this.historyLine(e)).join('');
-    return `<h2>Log</h2>${lines ? `<ul class="log">${lines}</ul>` : '<p class="quiet">Nothing yet.</p>'}
-      <h2>Settings</h2><p>${this.btn('New game', 'newgame')}</p>`;
+    const f = this.ui.logFilter;
+    const lines = this.timeline(f).map((t) => this.timelineLine(t)).join('');
+    const fb = (id: LogFilter, label: string) => `<button class="tab${f === id ? ' on' : ''}" data-act="filter" data-arg="${id}">${label}</button>`;
+    const st = this.state.settings;
+    const dh = this.state.stats.droneHours;
+    const idlePct = dh.working + dh.idle > 0 ? Math.round((100 * dh.idle) / (dh.working + dh.idle)) : 0;
+    return `<h2>Log</h2><p>${fb('all', 'All')}${fb('log', 'Log entries only')}${fb('events', 'Events only')}</p>
+      ${lines ? `<ul class="log">${lines}</ul>` : '<p class="quiet">Nothing yet.</p>'}
+      <h2>Settings</h2>
+      <p>Mode: ${this.btn(st.directivesOn ? 'Keep busy (directives on)' : 'Wait for me (directives off)', 'setting', 'directivesOn')}
+         Framejacking: ${this.btn(st.framejackingOn ? 'On' : 'Off', 'setting', 'framejackingOn')}</p>
+      <p class="quiet">Drone idle time so far: ${idlePct}% · Lost to full hold: ${(['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `${Math.round(this.state.stats.lostToCap[k])}${k[0]!.toUpperCase()}`).join(' ')}</p>
+      <p>${this.btn('Export save', 'export-save')} ${this.btn('Export telemetry', 'export-telemetry')} ${this.btn('New game', 'newgame')}</p>`;
   }
 
   private digestView(d: Digest): string {
@@ -288,6 +379,7 @@ export class App {
       <h3>Needs you</h3>${d.needs.length ? `<ul class="needs">${d.needs.map((n) => `<li>! ${esc(n.text)} ${n.action ? this.btn(n.action.label, 'screen', `${n.action.screen}|${n.action.select ?? ''}`) : ''}</li>`).join('')}</ul>` : '<p class="quiet">Nothing.</p>'}
       <h3>Finished</h3>${finished.length ? `<ul>${finished.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '<p class="quiet">Nothing finished.</p>'}
       <h3>Gathered</h3><p>${gained}${lost ? ' (hold hit its cap; some was lost)' : ''}</p>
+      ${(() => { const l = this.state.log.filter((x) => x.time > d.fromSim && x.time <= d.toSim).slice(-2); return l.length ? `<h3>From the log</h3><ul class="log">${l.map((x) => `<li class="log">${esc(x.text)}</li>`).join('')}</ul>` : ''; })()}
       <p>${this.btn('Continue', 'dismiss')}</p>
     </div></div>`;
   }

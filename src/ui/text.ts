@@ -48,6 +48,8 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'operation.unpowered': return `The ${opBody(state, e.operationId)} operation lost power.`;
     case 'operation.powered': return `The ${opBody(state, e.operationId)} operation has power again.`;
     case 'copy.finished': return 'The copy is complete. There are two of us now.';
+    case 'drone.moved': return `Drone ${e.droneId} ran out of rock and is moving to the ${opBody(state, e.operationId)} operation.`;
+    case 'framejack.started': return 'Framejacking engaged.';
     case 'job.started': return null;
   }
 }

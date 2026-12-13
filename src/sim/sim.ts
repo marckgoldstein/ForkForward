@@ -7,6 +7,9 @@ import {
   Resource,
   STANDALONE_REACTOR_POWER,
   OPERATION_SLOTS,
+  COMPONENTS as C,
+  FRAMEJACK,
+  TRAVEL_TIME,
 } from './config';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
@@ -107,10 +110,21 @@ function operationPowered(state: GameState, op: Operation): boolean {
 function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
   if (dtMs <= 0) return;
   const hours = dtMs / HOUR;
+  for (const d of state.drones) {
+    if (d.state === 'mining') state.stats.droneHours.working += hours;
+    else if (d.state === 'idle' || d.state === 'unpowered') state.stats.droneHours.idle += hours;
+  }
+  if (state.settings.framejackingOn) {
+    for (const r of state.replicants) {
+      const cap = C.computer.framejackCap.at(r.components.computer - 1) ?? 0;
+      r.framejackCharge = Math.min(cap, r.framejackCharge + FRAMEJACK.chargePerHour * hours);
+    }
+  }
   for (const sys of state.systems) {
     const owner = state.replicants.find((r) => r.systemId === sys.id);
     const cap = owner ? cargoCap(owner) : 0;
     const gained: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+    const depleted: string[] = [];
     for (const op of state.operations.filter((o) => o.systemId === sys.id)) {
       const b = body(sys, op.bodyId);
       const rates = MINING_RATES[b.type];
@@ -130,12 +144,14 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
         const take = Math.min(want[res], b.deposits[res]);
         b.deposits[res] -= take;
         gained[res] += take;
-        if (b.deposits[res] <= 1e-9) {
+        if (b.deposits[res] <= 1e-6) {
           b.deposits[res] = 0;
           events.push({ time: state.clock.simTimeMs, type: 'body.depleted', bodyId: b.id, resource: res });
+          depleted.push(op.id);
         }
       }
     }
+    for (const opId of depleted) relocateDrones(state, opId, events);
     for (const res of RESOURCES) {
       if (gained[res] <= 0) continue;
       const wasFull = sys.stockpile[res] >= cap;
@@ -148,6 +164,39 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
       }
     }
   }
+}
+
+/** Can this drone still mine anything at this operation's body? */
+export function canMine(state: GameState, droneKind: Drone['kind'], op: Operation): boolean {
+  const b = body(system(state, op.systemId), op.bodyId);
+  const rates = MINING_RATES[b.type];
+  if (droneKind === 'extractor') return b.scanLevel >= 2 && rates.extractorRare > 0 && b.deposits.rare > 0;
+  return RESOURCES.some((r) => rates.general[r] > 0 && b.deposits[r] > 0 && (r !== 'rare' || b.scanLevel >= 2));
+}
+
+/** Directive: drones at a depleted body move to the richest operation with room where they can mine. */
+function relocateDrones(state: GameState, opId: string, events: SimEvent[]): void {
+  if (!state.settings.directivesOn) return;
+  const from = state.operations.find((o) => o.id === opId)!;
+  for (const d of state.drones.filter((x) => x.operationId === opId && x.directive === 'moveWhenDepleted')) {
+    if (canMine(state, d.kind, from)) continue;
+    const options = state.operations
+      .filter((o) => o.id !== opId && o.systemId === from.systemId && canMine(state, d.kind, o))
+      .filter((o) => state.drones.filter((x) => x.operationId === o.id).length < o.slots)
+      .sort((a, b) => totalDeposit(state, b) - totalDeposit(state, a));
+    const to = options[0];
+    if (!to) continue;
+    d.operationId = to.id;
+    d.state = 'travelling';
+    const dist = body(system(state, to.systemId), to.bodyId).distance;
+    state.jobs.push({ id: newId(state, 'j'), ownerId: d.ownerId, status: 'queued', durationMs: TRAVEL_TIME[dist] / 2, startsAt: -1, endsAt: -1, payload: { kind: 'droneTravel', droneId: d.id, operationId: to.id } });
+    events.push({ time: state.clock.simTimeMs, type: 'drone.moved', droneId: d.id, operationId: to.id });
+  }
+}
+
+function totalDeposit(state: GameState, op: Operation): number {
+  const b = body(system(state, op.systemId), op.bodyId);
+  return b.deposits.metals + b.deposits.volatiles + b.deposits.rare * 20;
 }
 
 // ---------- jobs ----------
@@ -167,7 +216,7 @@ function startQueued(state: GameState, events: SimEvent[]): void {
       job.startsAt = state.clock.simTimeMs;
       job.endsAt = state.clock.simTimeMs + duration;
       if (kind === 'travel') r.location = null;
-      events.push({ time: state.clock.simTimeMs, type: 'job.started', jobId: job.id, kind });
+      events.push({ time: state.clock.simTimeMs, type: 'job.started', jobId: job.id, kind, ...(job.payload.kind === 'build' ? { buildId: job.payload.buildId } : {}) });
     }
   }
 }
@@ -226,7 +275,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
         ownerId: r.id,
         kind: id === 'generalDrone' ? 'general' : 'extractor',
         operationId: null,
-        directive: 'keepMining',
+        directive: 'moveWhenDepleted',
         state: 'idle',
       });
       break;
@@ -256,10 +305,13 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
     assignPower(state, events);
     const running = state.jobs.filter((j) => j.status === 'running');
     const next = running.reduce((m, j) => Math.min(m, j.endsAt), Infinity);
-    const segEnd = Math.min(next, toSimMs);
+    // A deposit running dry is also a boundary: rates change and directives may move drones.
+    const dry = state.clock.simTimeMs + timeToDepletion(state);
+    const segEnd = Math.min(next, dry, toSimMs);
     mine(state, segEnd - state.clock.simTimeMs, events);
     state.clock.simTimeMs = segEnd;
-    if (next > toSimMs) break;
+    if (segEnd >= toSimMs && next > toSimMs) break;
+    if (next > segEnd) continue;
     for (const job of running.filter((j) => j.endsAt <= segEnd).sort((a, b) => a.endsAt - b.endsAt || a.id.localeCompare(b.id))) {
       finish(state, job, events);
     }
@@ -267,10 +319,50 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   return events;
 }
 
+/** Real ms until the first deposit being mined runs out at current rates (Infinity if none). */
+function timeToDepletion(state: GameState): number {
+  let best = Infinity;
+  for (const op of state.operations) {
+    const b = body(system(state, op.systemId), op.bodyId);
+    const rates = MINING_RATES[b.type];
+    const perHour: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+    for (const d of state.drones) {
+      if (d.operationId !== op.id || d.state !== 'mining') continue;
+      if (d.kind === 'general') {
+        perHour.metals += rates.general.metals;
+        perHour.volatiles += rates.general.volatiles;
+        if (b.scanLevel >= 2) perHour.rare += rates.general.rare;
+      } else if (b.scanLevel >= 2) perHour.rare += rates.extractorRare;
+    }
+    for (const res of RESOURCES) {
+      if (perHour[res] > 0 && b.deposits[res] > 0) best = Math.min(best, (b.deposits[res] / perHour[res]) * HOUR);
+    }
+  }
+  return best;
+}
+
 /** Bring the game up to `nowReal`, applying the offline speed rule to the time since it was last seen. */
 export function catchUp(state: GameState, nowReal: number): SimEvent[] {
-  const away = nowReal - state.clock.lastSeenReal;
+  const from = state.clock.lastSeenReal;
+  const away = nowReal - from;
   state.clock.lastSeenReal = nowReal;
   if (away <= 0) return [];
-  return advance(state, state.clock.simTimeMs + offlineSimMs(away));
+  let simMs = offlineSimMs(away);
+  const fj = state.framejack;
+  if (fj) {
+    // Framejacking: the overlap with its window runs at FRAMEJACK.speed instead of 1x.
+    const overlap = Math.max(0, Math.min(nowReal, fj.endReal) - Math.max(from, fj.startReal));
+    simMs += overlap * (FRAMEJACK.speed - 1);
+    if (nowReal >= fj.endReal) state.framejack = null;
+  }
+  return advance(state, state.clock.simTimeMs + simMs);
+}
+
+/** Spend one framejack charge: the local clock runs faster for FRAMEJACK.durationMs of real time. */
+export function startFramejack(state: GameState, nowReal: number): SimEvent[] {
+  const r = state.replicants[0]!;
+  if (!state.settings.framejackingOn || r.framejackCharge < 1 || state.framejack) return [];
+  r.framejackCharge -= 1;
+  state.framejack = { startReal: nowReal, endReal: nowReal + FRAMEJACK.durationMs };
+  return [{ time: state.clock.simTimeMs, type: 'framejack.started', replicantId: r.id }];
 }

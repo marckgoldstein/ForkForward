@@ -54,7 +54,8 @@ export interface Operation {
   reactors: number;
 }
 
-export type DroneDirective = 'keepMining' | 'returnWhenFull' | 'moveToRichest';
+/** keepMining: stay put. moveWhenDepleted: when this body runs out, move to the richest operation with room (needs directives on). */
+export type DroneDirective = 'keepMining' | 'moveWhenDepleted';
 export interface Drone {
   id: string;
   ownerId: string;
@@ -95,10 +96,14 @@ export interface GameState {
   jobs: Job[];
   /** Counter for new ids (jobs, drones, operations). */
   nextId: number;
-  stats: { lostToCap: Record<Resource, number> };
+  stats: { lostToCap: Record<Resource, number>; droneHours: { working: number; idle: number } };
+  /** Real-time window during which framejacking runs the local clock faster. */
+  framejack: { startReal: number; endReal: number } | null;
   /** Recent simulation events, newest last, capped (see HISTORY_LIMIT). */
   history: SimEvent[];
   log: { time: number; entryId: number; text: string }[];
+  /** Log bookkeeping: when each entry last fired, and how long conditions have held. */
+  narrator?: { fired: Record<number, number>; since: Record<string, number> };
   telemetry: { time: number; kind: string; data: Record<string, unknown> }[];
 }
 
@@ -138,7 +143,7 @@ export function newGame(seed: number, nowReal: number): GameState {
     ownerId: 'r1',
     kind: 'general',
     operationId: null,
-    directive: 'keepMining',
+    directive: 'moveWhenDepleted',
     state: 'idle',
   }));
 
@@ -164,7 +169,8 @@ export function newGame(seed: number, nowReal: number): GameState {
     drones,
     jobs: [],
     nextId: 100,
-    stats: { lostToCap: { metals: 0, volatiles: 0, rare: 0 } },
+    stats: { lostToCap: { metals: 0, volatiles: 0, rare: 0 }, droneHours: { working: 0, idle: 0 } },
+    framejack: null,
     history: [],
     log: [],
     telemetry: [],
