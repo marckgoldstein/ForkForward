@@ -1,4 +1,4 @@
-import { BodyType, Resource, START } from './config';
+import { BodyType, BuildId, Resource, START } from './config';
 import { nextRandom } from './rng';
 
 export const SAVE_VERSION = 1;
@@ -40,6 +40,8 @@ export interface Replicant {
   location: string | null;
   components: Components;
   framejackCharge: number;
+  /** Copy stages finished: 0 none, 1 hull, 2 systems, 3 imprint (POC 1 complete). */
+  copyStage: number;
 }
 
 export interface Operation {
@@ -48,7 +50,6 @@ export interface Operation {
   bodyId: string;
   slots: number;
   reactors: number;
-  droneIds: string[];
 }
 
 export type DroneDirective = 'keepMining' | 'returnWhenFull' | 'moveToRichest';
@@ -61,13 +62,22 @@ export interface Drone {
   state: 'idle' | 'travelling' | 'mining' | 'unpowered';
 }
 
+export type JobPayload =
+  | { kind: 'build'; buildId: BuildId; bodyId: string | null; operationId: string | null }
+  | { kind: 'scan'; bodyId: string; level: 1 | 2 }
+  | { kind: 'travel'; toBodyId: string }
+  | { kind: 'droneTravel'; droneId: string; operationId: string };
+
 export interface Job {
   id: string;
-  kind: string;
   ownerId: string;
+  status: 'queued' | 'running';
+  /** Real ms the job takes once running (builds are scaled by fabricator speed when they start). */
+  durationMs: number;
+  /** Sim time the job started and will end; -1 while queued. */
   startsAt: number;
   endsAt: number;
-  payload: Record<string, unknown>;
+  payload: JobPayload;
 }
 
 export interface GameState {
@@ -81,6 +91,9 @@ export interface GameState {
   operations: Operation[];
   drones: Drone[];
   jobs: Job[];
+  /** Counter for new ids (jobs, drones, operations). */
+  nextId: number;
+  stats: { lostToCap: Record<Resource, number> };
   log: { time: number; entryId: number; text: string }[];
   telemetry: { time: number; kind: string; data: Record<string, unknown> }[];
 }
@@ -139,12 +152,15 @@ export function newGame(seed: number, nowReal: number): GameState {
         location: 'b1',
         components: { reactor: 1, droneBay: 1, fabricator: 1, sensors: 1, cargo: 1, computer: 1, drive: 1 },
         framejackCharge: START.framejackCharge,
+        copyStage: 0,
       },
     ],
     systems: [{ id: 's1', name: 'Home system', stockpile: { ...START.stock }, bodies }],
     operations: [],
     drones,
     jobs: [],
+    nextId: 100,
+    stats: { lostToCap: { metals: 0, volatiles: 0, rare: 0 } },
     log: [],
     telemetry: [],
   };

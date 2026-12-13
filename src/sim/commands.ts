@@ -1,0 +1,123 @@
+import { BUILDS, BuildId, Cost, Resource, SCAN_TIME, TRAVEL_TIME } from './config';
+import { Distance, GameState, JobPayload } from './state';
+import { RESOURCES, body, maxDrones, newId, replicant, system } from './sim';
+
+export type Command =
+  | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string }
+  | { type: 'scan'; replicantId: string; bodyId: string; level: 1 | 2 }
+  | { type: 'travel'; replicantId: string; bodyId: string }
+  | { type: 'assignDrone'; droneId: string; operationId: string | null };
+
+export type Result = { ok: true } | { ok: false; error: string };
+
+const fail = (error: string): Result => ({ ok: false, error });
+
+const UPGRADE_PATH: Partial<Record<BuildId, [keyof GameState['replicants'][number]['components'], number]>> = {
+  droneBay2: ['droneBay', 1], droneBay3: ['droneBay', 2],
+  cargo2: ['cargo', 1], cargo3: ['cargo', 2],
+  reactor2: ['reactor', 1], reactor3: ['reactor', 2],
+  sensors2: ['sensors', 1], sensors3: ['sensors', 2],
+  fabricator2: ['fabricator', 1], fabricator3: ['fabricator', 2],
+  computer2: ['computer', 1],
+};
+const COPY_STAGE: Partial<Record<BuildId, number>> = { copyHull: 1, copySystems: 2, copyImprint: 3 };
+
+export function travelTime(d: Distance): number {
+  return TRAVEL_TIME[d];
+}
+
+function canAfford(stock: Record<Resource, number>, cost: Cost): boolean {
+  return RESOURCES.every((r) => stock[r] >= (cost[r] ?? 0));
+}
+
+function queueJob(state: GameState, ownerId: string, durationMs: number, payload: JobPayload): void {
+  state.jobs.push({ id: newId(state, 'j'), ownerId, status: 'queued', durationMs, startsAt: -1, endsAt: -1, payload });
+}
+
+/** Validate and apply a player command at the current sim time. Costs are paid when a build is queued. */
+export function apply(state: GameState, cmd: Command): Result {
+  switch (cmd.type) {
+    case 'queueBuild': {
+      const r = replicant(state, cmd.replicantId);
+      const sys = system(state, r.systemId);
+      const def = BUILDS[cmd.buildId];
+      const queued = state.jobs.filter((j) => j.ownerId === r.id && j.payload.kind === 'build').map((j) => (j.payload as { buildId: BuildId }).buildId);
+
+      const path = UPGRADE_PATH[cmd.buildId];
+      if (path) {
+        if (r.components[path[0]] !== path[1]) return fail('Needs the previous level first');
+        if (queued.some((b) => UPGRADE_PATH[b]?.[0] === path[0])) return fail('An upgrade for this component is already queued');
+      }
+      const stage = COPY_STAGE[cmd.buildId];
+      if (stage) {
+        if (r.components.fabricator < 2) return fail('Needs Fabricator level 2');
+        if (r.copyStage !== stage - 1 || queued.some((b) => COPY_STAGE[b])) return fail('Copy stages must be built in order');
+      }
+      if (cmd.buildId === 'extractorDrone' && r.components.sensors < 2) return fail('Needs Sensors level 2');
+      if (cmd.buildId === 'generalDrone' || cmd.buildId === 'extractorDrone') {
+        const owned = state.drones.filter((d) => d.ownerId === r.id).length;
+        const pending = queued.filter((b) => b === 'generalDrone' || b === 'extractorDrone').length;
+        if (owned + pending >= maxDrones(r)) return fail('Drone bay is at its limit');
+      }
+
+      let bodyId: string | null = null;
+      let operationId: string | null = null;
+      if (cmd.buildId === 'operation') {
+        if (!r.location) return fail('The ship must be orbiting a body');
+        if (state.operations.some((o) => o.bodyId === r.location) || queued.includes('operation')) return fail('An operation is already here or queued');
+        bodyId = r.location;
+      }
+      if (cmd.buildId === 'operationExpansion' || cmd.buildId === 'standaloneReactor') {
+        const op = state.operations.find((o) => o.id === cmd.operationId);
+        if (!op) return fail('Pick an operation');
+        if (op.bodyId !== r.location) return fail('The ship must be at that operation');
+        bodyId = op.bodyId;
+        operationId = op.id;
+      }
+
+      if (!canAfford(sys.stockpile, def.cost)) return fail('Not enough resources');
+      for (const res of RESOURCES) sys.stockpile[res] -= def.cost[res as keyof typeof def.cost] ?? 0;
+      queueJob(state, r.id, def.timeMs, { kind: 'build', buildId: cmd.buildId, bodyId, operationId });
+      return { ok: true };
+    }
+    case 'scan': {
+      const r = replicant(state, cmd.replicantId);
+      const b = body(system(state, r.systemId), cmd.bodyId);
+      if (cmd.level === 2 && r.components.sensors < 2) return fail('Deep scans need Sensors level 2');
+      if (r.location !== b.id && r.components.sensors < 3) return fail('The ship must be orbiting that body');
+      if (b.scanLevel >= cmd.level) return fail('Already scanned');
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'scan')) return fail('A scan is already queued');
+      queueJob(state, r.id, cmd.level === 1 ? SCAN_TIME.surface : SCAN_TIME.deep, { kind: 'scan', bodyId: b.id, level: cmd.level });
+      return { ok: true };
+    }
+    case 'travel': {
+      const r = replicant(state, cmd.replicantId);
+      const b = body(system(state, r.systemId), cmd.bodyId);
+      if (r.location === b.id) return fail('Already there');
+      if (state.jobs.some((j) => j.ownerId === r.id && (j.payload.kind === 'travel' || j.payload.kind === 'scan'))) {
+        return fail('Finish the current trip or scan first');
+      }
+      queueJob(state, r.id, travelTime(b.distance), { kind: 'travel', toBodyId: b.id });
+      return { ok: true };
+    }
+    case 'assignDrone': {
+      const d = state.drones.find((x) => x.id === cmd.droneId);
+      if (!d) return fail('No such drone');
+      state.jobs = state.jobs.filter((j) => !(j.payload.kind === 'droneTravel' && j.payload.droneId === d.id));
+      if (cmd.operationId === null) {
+        d.operationId = null;
+        d.state = 'idle';
+        return { ok: true };
+      }
+      const op = state.operations.find((o) => o.id === cmd.operationId);
+      if (!op) return fail('No such operation');
+      const here = state.drones.filter((x) => x.operationId === op.id && x.id !== d.id).length;
+      if (here >= op.slots) return fail('That operation has no free slots');
+      const b = body(system(state, op.systemId), op.bodyId);
+      d.operationId = op.id;
+      d.state = 'travelling';
+      queueJob(state, d.ownerId, travelTime(b.distance) / 2, { kind: 'droneTravel', droneId: d.id, operationId: op.id });
+      return { ok: true };
+    }
+  }
+}

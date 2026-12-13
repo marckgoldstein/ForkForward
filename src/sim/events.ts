@@ -1,0 +1,15 @@
+import { BuildId, Resource } from './config';
+
+/** Everything the simulation reports. The digest, log and telemetry listen to these. */
+export type SimEvent = { time: number } & (
+  | { type: 'job.started'; jobId: string; kind: string }
+  | { type: 'build.finished'; buildId: BuildId; bodyId: string | null }
+  | { type: 'scan.finished'; bodyId: string; level: 1 | 2 }
+  | { type: 'travel.finished'; bodyId: string }
+  | { type: 'drone.arrived'; droneId: string; operationId: string }
+  | { type: 'hold.full'; resource: Resource }
+  | { type: 'body.depleted'; bodyId: string; resource: Resource }
+  | { type: 'operation.unpowered'; operationId: string }
+  | { type: 'operation.powered'; operationId: string }
+  | { type: 'copy.finished'; replicantId: string }
+);
