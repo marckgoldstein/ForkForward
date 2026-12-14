@@ -2,7 +2,7 @@ import { BUILDS, BuildId, COMPONENTS, Resource, SCAN_TIME } from '../sim/config'
 import { formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
-import { cargoCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
+import { advance, cargoCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
 import { GameState, HISTORY_LIMIT, SAVE_VERSION, newGame } from '../sim/state';
 import { BUILD_NAMES, bodyName, costText, eventText } from './text';
 import { Digest, Screen, digest, needsYou, power } from './view-model';
@@ -117,6 +117,18 @@ export class App {
         record(this.state, 'screen', { screen: a }, this.now());
         break;
       case 'filter': this.ui.logFilter = a as LogFilter; break;
+      case 'skip': {
+        // Testing tool: jump the whole simulation forward to when this job ends.
+        this.step();
+        const job = this.state.jobs.find((j) => j.id === a && j.status === 'running');
+        if (job) {
+          record(this.state, 'debug.skip', { jobId: job.id, skippedMs: Math.round(job.endsAt - this.state.clock.simTimeMs) }, this.now());
+          this.afterEvents(advance(this.state, job.endsAt));
+          this.step();
+          this.save();
+        }
+        break;
+      }
       case 'framejack': {
         this.step();
         const ev = startFramejack(this.state, this.now());
@@ -225,9 +237,10 @@ export class App {
         p.kind === 'travel' ? `Drive · travel to ${bodyName(s, p.toBodyId)}` :
         `Drone ${p.droneId} · flying to ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}`;
       const when = j.status === 'running' ? this.remaining(j.endsAt) : p.kind === 'build' ? `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))})` : 'waiting';
-      return `<tr><td>${esc(what)}</td><td class="num">${when}</td></tr>`;
+      const skip = j.status === 'running' ? this.btn('Skip', 'skip', j.id) : '';
+      return `<tr><td>${esc(what)}</td><td class="num">${when}</td><td>${skip}</td></tr>`;
     });
-    return `<table><tr><th>Active jobs</th><th class="num">real time left</th></tr>${rows.join('')}</table>`;
+    return `<table><tr><th>Active jobs</th><th class="num">real time left</th><th class="quiet">testing</th></tr>${rows.join('')}</table>`;
   }
 
   private bridge(): string {
