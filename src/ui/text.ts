@@ -1,6 +1,7 @@
 import { BUILDS, BuildId, Resource } from '../sim/config';
 import { SimEvent } from '../sim/events';
 import { GameState } from '../sim/state';
+import { defaultName, nameOf } from '../sim/names';
 
 export const BUILD_NAMES: Record<BuildId, string> = {
   operation: 'Mining operation',
@@ -28,13 +29,15 @@ export function costText(id: BuildId): string {
     .join(' ');
 }
 
-export function bodyName(state: GameState, id: string | null | undefined): string {
+/** A body's name as the given copy (default: the one you are) knows it. */
+export function bodyName(state: GameState, id: string | null | undefined, rid?: string): string {
   if (!id) return 'deep space';
-  return state.systems.flatMap((s) => s.bodies).find((b) => b.id === id)?.name ?? id;
+  return nameOf(state, id, rid);
 }
 
-export function systemName(state: GameState, id: string | null | undefined): string {
-  return state.systems.find((s) => s.id === id)?.name ?? 'somewhere';
+export function systemName(state: GameState, id: string | null | undefined, rid?: string): string {
+  if (!id || !state.systems.some((s) => s.id === id)) return 'somewhere';
+  return nameOf(state, id, rid);
 }
 
 function opBody(state: GameState, opId: string): string {
@@ -57,6 +60,8 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'framejack.started': return 'Framejacking engaged.';
     case 'survey.finished': return `Sky survey complete: ${e.observed} star${e.observed === 1 ? '' : 's'} observed${e.changes.length ? `, ${e.changes.length} changed since last look` : ''}.`;
     case 'salvage.finished': return e.found ? `Salvaged the derelict: +${e.metals} metals, +${e.rare} rare.` : 'The derelict was gone before salvage finished.';
+    case 'name.given': return `Named ${state.systems.some((x) => x.id === e.targetId) ? 'the star' : defaultName(state, e.targetId)} "${e.name}".`;
+    case 'reconcile.finished': return e.ok ? `Reconcile complete: ${e.names} new names, ${e.stars} newer star reports.` : 'Reconcile interrupted.';
     case 'jump.finished': return `Arrived at ${systemName(state, e.systemId)}.`;
     case 'job.started': return null;
   }

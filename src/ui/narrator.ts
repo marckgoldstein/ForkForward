@@ -85,7 +85,7 @@ export function narrate(state: GameState, events: SimEvent[], ctx: NarrateContex
         break;
       }
       case 'jump.finished': {
-        const star = systemName(state, e.systemId);
+        const star = systemName(state, e.systemId, rid);
         const sys = state.systems.find((x) => x.id === e.systemId)!;
         if (e.ageYears === null) say(rid, `First look at ${star}: ${sys.bodies.length} bodies around a ${sys.starType} star. Nobody has filed a report on it. I am the report.`, e.time);
         else if (e.notes.length) say(rid, `My data on ${star} was ${years(e.ageYears)} old. ${sentence(e.notes)}`, e.time);
@@ -93,9 +93,21 @@ export function narrate(state: GameState, events: SimEvent[], ctx: NarrateContex
         break;
       }
       case 'survey.finished':
-        for (const c of e.changes) say(rid, `New light from ${systemName(state, c.systemId)} (${years(c.ageYears)} old): ${c.notes.join(', ')}.`, e.time);
+        for (const c of e.changes) say(rid, `New light from ${systemName(state, c.systemId, rid)} (${years(c.ageYears)} old): ${c.notes.join(', ')}.`, e.time);
         if (!e.changes.length) say(rid, `Sky survey done. ${e.observed} stars, each one a postcard from the past.`, e.time);
         break;
+      case 'name.given': {
+        const isStar = state.systems.some((x) => x.id === e.targetId);
+        say(rid, isStar ? `I am calling this star ${e.name}. The catalog can keep its number.` : `I am calling this one ${e.name}. It looked like a ${e.name}.`, e.time);
+        break;
+      }
+      case 'reconcile.finished': {
+        const o = state.replicants.find((x) => x.id === e.withId);
+        if (!e.ok) { say(rid, `${o?.name ?? 'The other copy'} left before we finished reconciling.`, e.time); break; }
+        say(rid, `Reconciled with ${o?.name}. I learned ${e.names} name${e.names === 1 ? '' : 's'} and ${e.stars} newer star report${e.stars === 1 ? '' : 's'}; they learned ${e.theirNames} of my names.`, e.time);
+        if (o) say(o.id, `${state.replicants.find((x) => x.id === rid)?.name} reconciled with me. We compared notes and argued about names.`, e.time);
+        break;
+      }
       case 'salvage.finished':
         if (e.found) say(rid, `Salvaged a derelict probe: ${e.metals} metals, ${e.rare} rare. Not one of ours. I said a few words first. Then I took its wiring.`, e.time);
         break;
@@ -112,7 +124,7 @@ export function narrate(state: GameState, events: SimEvent[], ctx: NarrateContex
       const from = state.systems.find((x) => x.id === r.transit!.fromSystemId)!;
       const to = state.systems.find((x) => x.id === r.transit!.toSystemId)!;
       const trip = (r.transit.arriveAt - r.transit.departAt) / YEAR_MS;
-      say(r.id, `Leaving ${systemName(state, from.id)} for ${to.name}, ${distanceLy(from, to).toFixed(1)} light-years out. The trip takes ${years(trip)}. I will be fine. I have podcasts. I am the podcasts.`, r.transit.departAt);
+      say(r.id, `Leaving ${systemName(state, from.id, r.id)} for ${systemName(state, to.id, r.id)}, ${distanceLy(from, to).toFixed(1)} light-years out. The trip takes ${years(trip)}. I will be fine. I have podcasts. I am the podcasts.`, r.transit.departAt);
     }
     if (r.transit) continue;
     const sys = state.systems.find((x) => x.id === r.systemId)!;

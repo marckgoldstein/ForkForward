@@ -1,5 +1,6 @@
 import { BodyType, DRIVE, GALAXY, Resource, SURVEY, YEAR_MS } from './config';
 import { nextRandom } from './rng';
+import { bodyClass, defaultBodyNames, nameOf, starDesignation } from './names';
 import type { Body, Distance, GameState, Replicant, StarSystem } from './state';
 
 // POC 2: the local stars, their seeded timelines of change, and light-delayed knowledge.
@@ -33,7 +34,7 @@ export interface StarSnapshot {
   starType: StarType;
   bodyCount: number;
   derelict: boolean;
-  /** Names of stripped belts and scorched bodies. */
+  /** Ids of stripped belts and scorched bodies. */
   stripped: string[];
   scorched: string[];
 }
@@ -50,8 +51,6 @@ export interface StarKnowledge {
 // ---------- generation ----------
 
 const STAR_TYPES: [StarType, number][] = [['red dwarf', 40], ['orange', 20], ['yellow', 15], ['white', 10], ['white dwarf', 8], ['binary', 7]];
-const SYLLABLES = ['ka', 'vel', 'tor', 'ise', 'mar', 'dun', 'rho', 'sef', 'ul', 'pra', 'nix', 'bel', 'cor', 'ae', 'tal', 'gri', 'os', 'lum', 'fen', 'ixa', 'qua', 'ren', 'zo', 'hal'];
-const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'];
 const BANDS: Distance[] = ['near', 'near', 'mid', 'mid', 'far', 'far', 'veryFar'];
 const BODY_WEIGHTS: [BodyType, number][] = [['rocky', 35], ['belt', 15], ['gas', 20], ['icy', 18], ['dwarf', 12]];
 
@@ -93,12 +92,9 @@ export function generateGalaxy(seed: number): { systems: StarSystem[]; derelicts
     if (distanceLy(p, { x: 0, y: 0 }) < 3) continue;
     if (placed.some((q) => distanceLy(p, q) < GALAXY.minSeparationLy)) continue;
     placed.push(p);
+    const starType = pick(rng, STAR_TYPES);
     let name = '';
-    do {
-      name = SYLLABLES[Math.floor(rng() * SYLLABLES.length)]! + SYLLABLES[Math.floor(rng() * SYLLABLES.length)]!;
-      if (rng() < 0.3) name += SYLLABLES[Math.floor(rng() * SYLLABLES.length)]!;
-      name = name[0]!.toUpperCase() + name.slice(1);
-    } while (names.has(name));
+    do name = starDesignation(rng, starType === 'binary'); while (names.has(name));
     names.add(name);
     const id = `s${systems.length + 2}`;
     const count = 2 + Math.floor(rng() * 6);
@@ -108,14 +104,16 @@ export function generateGalaxy(seed: number): { systems: StarSystem[]; derelicts
       const scale = 0.6 + rng() * 0.8;
       bodies.push({
         id: `${id}b${b + 1}`,
-        name: type === 'belt' ? `${name} belt` : `${name} ${ROMAN[b]}`,
+        name: '',
+        cls: bodyClass(type, scale),
         type,
         distance: BANDS[b]!,
         scanLevel: 0,
         deposits: { metals: Math.round(5000 * scale), volatiles: Math.round(4000 * scale), rare: Math.round(300 * scale) },
       });
     }
-    systems.push({ id, name, x: p.x, y: p.y, starType: pick(rng, STAR_TYPES), bodies, stockpile: { metals: 0, volatiles: 0, rare: 0 } });
+    defaultBodyNames(name, bodies).forEach((n, i) => (bodies[i]!.name = n));
+    systems.push({ id, name, x: p.x, y: p.y, starType, bodies, stockpile: { metals: 0, volatiles: 0, rare: 0 } });
   }
 
   const derelicts: Derelict[] = [];
@@ -227,8 +225,8 @@ export function snapshotAt(state: GameState, systemId: string, t: number): StarS
     starType: sys.starType,
     bodyCount: sys.bodies.length,
     derelict: state.galaxy.derelicts.some((d) => d.systemId === systemId && d.appearsAt <= t && (d.goneAt === null || d.goneAt > t)),
-    stripped: sys.bodies.filter((b) => b.strippedAt !== undefined && b.strippedAt <= t).map((b) => b.name),
-    scorched: sys.bodies.filter((b) => b.scorchedAt !== undefined && b.scorchedAt <= t).map((b) => b.name),
+    stripped: sys.bodies.filter((b) => b.strippedAt !== undefined && b.strippedAt <= t).map((b) => b.id),
+    scorched: sys.bodies.filter((b) => b.scorchedAt !== undefined && b.scorchedAt <= t).map((b) => b.id),
   };
 }
 
@@ -253,12 +251,12 @@ export function learn(state: GameState, r: Replicant, systemId: string, k: StarK
 }
 
 /** Plain-language differences between an old picture and a newer one. */
-export function differences(old: StarSnapshot, now: StarSnapshot): string[] {
+export function differences(old: StarSnapshot, now: StarSnapshot, nameOf: (id: string) => string = (id) => id): string[] {
   const out: string[] = [];
   if (old.derelict && !now.derelict) out.push('the derelict is gone');
   if (!old.derelict && now.derelict) out.push('there is a derelict signal that was not there before');
-  for (const b of now.stripped) if (!old.stripped.includes(b)) out.push(`${b} has been strip-mined`);
-  for (const b of now.scorched) if (!old.scorched.includes(b)) out.push(`${b} has been scorched by a flare`);
+  for (const b of now.stripped) if (!old.stripped.includes(b)) out.push(`${nameOf(b)} has been strip-mined`);
+  for (const b of now.scorched) if (!old.scorched.includes(b)) out.push(`${nameOf(b)} has been scorched by a flare`);
   return out;
 }
 
@@ -281,7 +279,7 @@ export function skySurvey(state: GameState, r: Replicant): { observed: number; c
     const asOf = now - d * YEAR_MS;
     const old = learn(state, r, sys.id, { level: 'sky', asOf, observedAt: now, data: snapshotAt(state, sys.id, asOf) });
     if (old && asOf > old.asOf) {
-      const notes = differences(old.data, snapshotAt(state, sys.id, asOf));
+      const notes = differences(old.data, snapshotAt(state, sys.id, asOf), (id) => nameOf(state, id, r.id));
       if (notes.length) changes.push({ systemId: sys.id, ageYears: d, notes });
     }
   }

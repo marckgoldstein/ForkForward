@@ -5,6 +5,7 @@ import { distanceLy, fuelFor, knowledgeOf, surveyRange, tripTimeMs } from '../si
 import { cargoCap, fabricatorSpeed } from '../sim/sim';
 import { GameState } from '../sim/state';
 import { INTERESTS, pov } from '../sim/family';
+import { defaultName, nameOf } from '../sim/names';
 import { BUILD_NAMES, bodyName, costText } from './text';
 
 // Verbose hover help for every clickable thing. Built at hover time from the element's
@@ -94,7 +95,7 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       const here = state.systems.find((x) => x.id === r.systemId)!;
       const ly = distanceLy(here, sys);
       const t = tripTimeMs(r, ly);
-      tip = `Travel to ${sys.name}, ${ly.toFixed(1)} ly away.` + (r.components.drive < 2 ? ' Needs Drive 2.' :
+      tip = `Travel to ${nameOf(state, sys.id)}, ${ly.toFixed(1)} ly away.` + (r.components.drive < 2 ? ' Needs Drive 2.' :
         ` Takes ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years). Fuel: ${fuelFor(ly)} volatiles, paid when you leave. The ship carries up to ${cargoCap(r)} of each resource from this stockpile, plus idle drones. Drones at operations stay behind; operations without a standalone reactor stop. All other jobs must be finished first.`);
       break;
     }
@@ -102,7 +103,7 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       const sys = state.systems.find((x) => x.id === a);
       if (!sys) break;
       const k = knowledgeOf(state, r, sys.id);
-      tip = `${sys.name}: ${!k ? 'never observed' : !r.transit && r.systemId === sys.id ? 'you are here (current)' : `${k.level === 'visited' ? 'visited, notes' : 'sky data'} ${formatAge(k.asOf, state.clock.simTimeMs)}`}. Click for details and travel.`;
+      tip = `${nameOf(state, sys.id)}: ${!k ? 'never observed' : !r.transit && r.systemId === sys.id ? 'you are here (current)' : `${k.level === 'visited' ? 'visited, notes' : 'sky data'} ${formatAge(k.asOf, state.clock.simTimeMs)}`}. Click for details and travel.`;
       break;
     }
     case 'select': tip = `Select ${bodyName(state, a)} to see actions for it: travel, scans, operation, reactor, expansion.`; break;
@@ -132,6 +133,16 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
         : a === 'bare' ? 'Every component at level 1: the cheapest and fastest copy, but it has to upgrade itself (and with Drive 1 it cannot leave the system).'
         : `${b === '1' ? 'Raise' : 'Lower'} the copy's ${a} level. Each level above 1 adds 25% of that upgrade's normal cost and time to the systems stage. You can't give a copy more than you have.`;
       break;
+    case 'rename': {
+      const isStar = state.systems.some((x) => x.id === a);
+      tip = `Give this ${isStar ? 'star' : 'body'} your own name (up to 32 characters). ${isStar ? 'You can rename a star while you are in its system.' : 'You can rename a body while you are orbiting it.'} The name is yours: other copies keep calling it ${defaultName(state, a ?? '')} until you Reconcile with them. Leave the box empty to go back to the catalog designation.`;
+      break;
+    }
+    case 'reconcile': {
+      const o = state.replicants.find((x) => x.id === a);
+      tip = `Info Reconcile with ${o?.name ?? 'this copy'}: ten minutes of comparing notes. You both end up with the newest star reports, the newest sightings of other copies, and each other's names for stars and planets (the more recent name wins). Both copies must be in the same system.`;
+      break;
+    }
     case 'arrived-close': tip = 'Close the summary and take over this copy.'; break;
   }
   if (!tip) return null;

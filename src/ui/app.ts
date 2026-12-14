@@ -1,9 +1,9 @@
-import { BUILDS, BuildId, COMPONENTS, DRIVE, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
+import { BUILDS, BuildId, COMPONENTS, DRIVE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
 import { advance, cargoCap, operationRate, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
-import { Components, GameState, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { Components, GameState, Replicant, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
 import { COPY_BASE, INTERESTS, copySpecExtra, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
@@ -11,6 +11,7 @@ import { Digest, Screen, digest, needsYou, poc2Progress, poc3Progress, power } f
 import { narrate } from './narrator';
 import { tipFor } from './tips';
 import { download, record } from './telemetry';
+import { CLASS_NOTES, defaultName, nameOf } from '../sim/names';
 
 const SURVEY_AFTER_MS = 2 * 60_000;
 const SURVEY_QUESTIONS = ['Did you know what to do?', 'Did it feel worth checking in?', 'Was it fun or funny?'];
@@ -25,7 +26,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null }
 
 const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null });
 
@@ -126,6 +127,7 @@ export class App {
     record(this.state, 'command', { ...cmd, ok: res.ok, error: res.ok ? undefined : res.error }, this.now());
     this.afterEvents(advance(this.state, this.state.clock.simTimeMs)); // let queued jobs start right away
     this.toast(res.ok ? this.confirmText(cmd) : `Couldn't do that: ${res.error}.`, res.ok);
+    if (cmd.type === 'rename' && this.ui.toast) this.ui.toast.instant = true; // nothing to monitor
     this.save();
     this.render();
   }
@@ -191,6 +193,13 @@ export class App {
       case 'export-save': download(`forkforward-save-${new Date(this.now()).toISOString().slice(0, 10)}.json`, this.state); break;
       case 'export-telemetry': download(`forkforward-telemetry-${new Date(this.now()).toISOString().slice(0, 10)}.json`, { stats: this.state.stats, settings: this.state.settings, telemetry: this.state.telemetry }); break;
       case 'select': this.ui.selectedBody = a!; break;
+      case 'rename': {
+        const cur = nameOf(this.state, a!);
+        const typed = window.prompt(`New name for ${cur} (leave empty to go back to ${defaultName(this.state, a!)}):`, cur);
+        if (typed === null) return;
+        return this.run({ type: 'rename', replicantId: this.state.pov, targetId: a!, name: typed });
+      }
+      case 'reconcile': return this.run({ type: 'reconcile', replicantId: this.state.pov, withId: a! });
       case 'star': this.ui.selectedStar = a!; break;
       case 'skysurvey': return this.run({ type: 'survey', replicantId: this.state.pov });
       case 'salvage': return this.run({ type: 'salvage', replicantId: this.state.pov });
@@ -339,6 +348,8 @@ export class App {
       case 'salvage': return `Salvage ${timing('salvage')}.`;
       case 'jump': return `Departed for ${systemName(s, cmd.systemId)}. Arriving in ${r.transit ? this.remaining(r.transit.arriveAt) : '?'} real time.`;
       case 'assignDrone': return cmd.operationId === null ? `Drone ${cmd.droneId} unassigned. It will ride along on the next interstellar trip.` : `Drone ${cmd.droneId} flying to ${bodyName(s, s.operations.find((o) => o.id === cmd.operationId)?.bodyId)}.`;
+      case 'rename': return cmd.name.trim() ? `Renamed to "${cmd.name.trim().slice(0, 32)}". Other copies keep the old name until you Reconcile with them.` : 'Name cleared. Back to the catalog designation.';
+      case 'reconcile': return `Reconcile with ${s.replicants.find((x) => x.id === cmd.withId)?.name} ${timing('reconcile')}.`;
       case 'setDirective': return `Drone ${cmd.droneId} will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
     }
   }
@@ -346,7 +357,7 @@ export class App {
   private toastView(): string {
     const t = this.ui.toast;
     if (!t || this.now() - t.at > TOAST_MS) return '';
-    const link = t.ok && this.ui.screen !== 'bridge' ? ` ${this.btn('Check the Bridge', 'screen', 'bridge')}` : t.ok ? ' <span class="quiet">Progress is under Jobs below.</span>' : '';
+    const link = t.instant ? '' : t.ok && this.ui.screen !== 'bridge' ? ` ${this.btn('Check the Bridge', 'screen', 'bridge')}` : t.ok ? ' <span class="quiet">Progress is under Jobs below.</span>' : '';
     return `<div class="toast ${t.ok ? 'ok' : 'bad'}" role="status"><span>${t.ok ? '✓' : '!'} ${esc(t.text)}</span>${link} <button class="x" data-act="toast-close" aria-label="Dismiss">×</button></div>`;
   }
 
@@ -401,7 +412,7 @@ export class App {
     const p = power(s);
     const travel = s.jobs.find((j) => j.payload.kind === 'travel' && j.status === 'running');
     const where = r.transit ? `between stars, bound for ${systemName(s, r.transit.toSystemId)} (${this.remaining(r.transit.arriveAt)})`
-      : r.location ? `orbiting ${bodyName(s, r.location)}${r.systemId !== 's1' ? `, ${this.here().name}` : ''}` : `in transit${travel ? ` (${this.remaining(travel.endsAt)})` : ''}`;
+      : r.location ? `orbiting ${bodyName(s, r.location)}${r.systemId !== 's1' ? `, ${systemName(s, r.systemId)}` : ''}` : `in transit${travel ? ` (${this.remaining(travel.endsAt)})` : ''}`;
     const res = (k: Resource, label: string) => {
       const v = Math.floor(st[k]);
       return `<span class="${v >= cap ? 'full' : ''}">${label} ${v}/${cap}</span>`;
@@ -438,6 +449,7 @@ export class App {
         p.kind === 'jump' ? `Drive · interstellar trip to ${systemName(s, p.toSystemId)}` :
         p.kind === 'survey' ? 'Sensors · sky survey' :
         p.kind === 'salvage' ? 'Salvage · stripping the derelict' :
+        p.kind === 'reconcile' ? `Comms · Reconcile with ${s.replicants.find((x) => x.id === p.withId)?.name ?? '?'}` :
         `Drone ${p.droneId} · flying to ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}`;
       const when = j.status === 'running' ? this.remaining(j.endsAt) : p.kind === 'build' ? `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))})` : 'waiting';
       const skip = j.status === 'running' ? this.btn('Skip', 'skip', j.id) : '';
@@ -560,14 +572,16 @@ export class App {
       const opText = op ? `${drones.length}/${op.slots} drones, ${op.reactors ? `${op.reactors} reactor(s)` : r.location === b.id ? 'ship-powered' : 'no power'}` : '-';
       const rateText = op ? this.rateText(operationRate(s, op)) || 'nothing' : '';
       const sel = this.ui.selectedBody === b.id;
-      return `<tr class="${sel ? 'sel' : ''}" data-act="select" data-arg="${b.id}"><td>${r.location === b.id ? '*' : ' '} ${esc(b.name)}</td><td>${dist[b.distance]}</td>
+      const custom = nameOf(s, b.id) !== b.name ? ` <span class="quiet">(${esc(b.name)})</span>` : '';
+      return `<tr class="${sel ? 'sel' : ''}" data-act="select" data-arg="${b.id}"><td>${r.location === b.id ? '*' : ' '} ${esc(bodyName(s, b.id))}${custom}</td><td title="${esc(CLASS_NOTES[b.cls])}">${esc(b.cls)}</td><td>${dist[b.distance]}</td>
         <td>${['none', 'surface', 'deep'][b.scanLevel]}</td><td>${esc(known(b))}</td><td>${esc(opText)}</td><td class="num">${esc(rateText)}</td></tr>`;
     });
     const der = presentDerelict(s, sys.id);
     const salvaging = s.jobs.some((j) => j.payload.kind === 'salvage');
     const derelict = der ? `<p class="goal">A derelict probe drifts here. ${salvaging ? 'Salvage under way.' : this.btn(`Salvage (${formatDuration(SALVAGE_TIME)})`, 'salvage')}</p>` : '';
-    return `<h2>${esc(sys.name)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it</p>${derelict}
-      <table><tr><th>Body</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th><th class="num">Mining per hour</th></tr>${rows.join('')}</table>
+    const starCustom = nameOf(s, sys.id) !== sys.name ? ` <span class="quiet">(${esc(sys.name)})</span>` : '';
+    return `<h2>${esc(systemName(s, sys.id))}${starCustom} ${this.btn('Rename star', 'rename', sys.id)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it · hover a class for what it means</p>${derelict}
+      <table><tr><th>Body</th><th>Class</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th><th class="num">Mining per hour</th></tr>${rows.join('')}</table>
       ${this.bodyPanel()}${this.dronePanel()}`;
   }
 
@@ -590,7 +604,8 @@ export class App {
       acts.push(this.btn(here ? `Build reactor (${costText('standaloneReactor')})` : 'Build reactor: travel first', 'build', `standaloneReactor|${op.id}`, !here));
       acts.push(this.btn(here ? `Expand +2 slots (${costText('operationExpansion')})` : 'Expand: travel first', 'build', `operationExpansion|${op.id}`, !here));
     }
-    return `<h3>Selected: ${esc(b.name)}</h3><p>${acts.join(' ')}</p>`;
+    acts.push(this.btn(here ? 'Rename' : 'Rename: travel first', 'rename', b.id, !here));
+    return `<h3>Selected: ${esc(bodyName(s, b.id))}</h3><p class="quiet">${esc(b.cls)}: ${esc(CLASS_NOTES[b.cls])}. Catalog designation ${esc(b.name)}.</p><p>${acts.join(' ')}</p>`;
   }
 
   private dronePanel(): string {
@@ -649,12 +664,20 @@ export class App {
       const flag = !self && s.settings.needsFlagsOn && needsYou(s, r).length ? `<span class="warn" title="">● needs you</span>` : '';
       return `<tr class="${self ? 'sel' : ''}"><td><b style="color:${r.color}">● ${esc(r.name)}</b>${r.generation ? ` <span class="quiet">gen ${r.generation}</span>` : ' <span class="quiet">original</span>'}</td>
         <td>${parent ? esc(parent.name) : '-'}</td><td>${self ? esc(where) : where}</td><td>${doing}</td><td class="quiet">${esc(r.quirk)}</td><td>${flag}</td>
-        <td>${self ? '<span class="quiet">current</span>' : this.btn(`Switch to ${r.name}`, 'switch', `${r.id}|roster`)}</td></tr>`;
+        <td>${self ? '<span class="quiet">current</span>' : this.btn(`Switch to ${r.name}`, 'switch', `${r.id}|roster`)}${self ? '' : ' ' + this.reconcileBtn(me, r)}</td></tr>`;
     });
     const hint = s.replicants.length === 1 ? '<p class="quiet">Just you so far. Build a copy on the Ship screen (three stages, needs Fabricator 2).</p>' : '';
     return `<h2>Family</h2>
       <p class="quiet">You are one copy at a time. Where the others are and what they are doing is what ${esc(me.name)} saw when you last shared a system, with its age. Switching is instant and free.</p>${hint}
       <table><tr><th>Copy</th><th>Parent</th><th>Where (last known)</th><th>Doing</th><th>Quirk</th><th></th><th></th></tr>${rows.join('')}</table>`;
+  }
+
+  private reconcileBtn(me: Replicant, r: Replicant): string {
+    const s = this.state;
+    const together = !me.transit && !r.transit && me.systemId === r.systemId;
+    const busy = s.jobs.some((j) => j.payload.kind === 'reconcile' && (j.ownerId === me.id || j.ownerId === r.id));
+    if (busy) return this.btn('Reconciling...', 'reconcile', r.id, true);
+    return this.btn(together ? `Reconcile (${formatDuration(RECONCILE_TIME)})` : 'Reconcile: same system only', 'reconcile', r.id, !together);
   }
 
   /** "Since you were last here" for the copy the player just switched into. */
@@ -696,7 +719,7 @@ export class App {
         ${visited ? `<circle cx="${sys.x}" cy="${sys.y}" r="0.65" fill="none" stroke="#58a6ff" stroke-width="0.08" stroke-opacity="${op.toFixed(2)}"/>` : ''}
         ${k?.data.derelict ? `<rect x="${sys.x + 0.45}" y="${sys.y - 0.75}" width="0.4" height="0.4" fill="#f0b72f" fill-opacity="${op.toFixed(2)}" transform="rotate(45 ${sys.x + 0.65} ${sys.y - 0.55})"/>` : ''}
         ${sel ? `<circle cx="${sys.x}" cy="${sys.y}" r="0.95" fill="none" stroke="#f0b72f" stroke-width="0.1"/>` : ''}
-        ${k ? `<text x="${sys.x + 0.6}" y="${sys.y + 0.3}" font-size="0.75" fill="#8b949e" fill-opacity="${op.toFixed(2)}">${esc(sys.name)}</text>` : ''}
+        ${k ? `<text x="${sys.x + 0.6}" y="${sys.y + 0.3}" font-size="0.75" fill="#8b949e" fill-opacity="${op.toFixed(2)}">${esc(systemName(s, sys.id))}</text>` : ''}
       </g>`;
     }).join('');
     const path = r.transit ? (() => {
@@ -745,7 +768,7 @@ export class App {
     const ly = distanceLy(from, sys);
     const k = knowledgeOf(s, r, sys.id);
     const lines: string[] = [];
-    lines.push(`<h3>${esc(sys.name)}${sys.id === 's1' ? ' (home)' : ''}</h3>`);
+    lines.push(`<h3>${esc(systemName(s, sys.id))}${sys.id === 's1' ? ' (home)' : ''}</h3>`);
     lines.push(`<p>${ly.toFixed(1)} ly away</p>`);
     if (here) lines.push('<p>You are here. What you see is current.</p>');
     else if (!k) lines.push(`<p class="quiet">Never observed. A sky survey sees stars within ${surveyRange(r)} ly.</p>`);
@@ -753,7 +776,7 @@ export class App {
     if (k) {
       const d = k.data;
       lines.push(`<p>${esc(d.starType)} star · ${d.bodyCount} bodies${d.derelict ? ' · <b class="age">derelict signal</b>' : ''}</p>`);
-      const marks = [...d.stripped.map((b) => `${b} strip-mined`), ...d.scorched.map((b) => `${b} flare-scorched`)];
+      const marks = [...d.stripped.map((b) => `${bodyName(s, b)} strip-mined`), ...d.scorched.map((b) => `${bodyName(s, b)} flare-scorched`)];
       if (marks.length) lines.push(`<p class="quiet">${esc(marks.join(' · '))}</p>`);
     }
     if (!here) {
@@ -766,7 +789,7 @@ export class App {
         lines.push(`<p class="quiet">The ship takes what fits in its hold (${cargoCap(r)} of each; half the stockpile at most if another copy stays here) and its idle drones. Operations without a reactor stop when you leave.</p>`);
         const busy = s.jobs.some((j) => j.payload.kind !== 'droneTravel');
         const why = r.transit ? 'between stars' : busy ? 'finish current jobs first' : stock < fuel ? 'not enough fuel' : '';
-        lines.push(this.btn(why ? `Travel: ${why}` : `Travel to ${sys.name}`, 'jump', sys.id, !!why));
+        lines.push(this.btn(why ? `Travel: ${why}` : `Travel to ${systemName(s, sys.id)}`, 'jump', sys.id, !!why));
       }
     }
     return lines.join('');
@@ -785,7 +808,7 @@ export class App {
         const notes = k ? [k.data.derelict ? 'derelict signal' : '', k.data.stripped.length ? 'strip-mined belt' : '', k.data.scorched.length ? 'flare damage' : ''].filter(Boolean).join(', ') : '';
         const trip = r.components.drive >= 2 && ly > 0 ? formatDuration(tripTimeMs(r, ly)) : '-';
         const known = !k ? 'none' : !r.transit && r.systemId === sys.id ? 'here' : k.level;
-        return `<tr class="${this.ui.selectedStar === sys.id ? 'sel' : ''}" data-act="star" data-arg="${sys.id}"><td>${esc(sys.name)}</td><td>${k ? esc(k.data.starType) : '?'}</td>
+        return `<tr class="${this.ui.selectedStar === sys.id ? 'sel' : ''}" data-act="star" data-arg="${sys.id}"><td>${esc(systemName(s, sys.id))}</td><td>${k ? esc(k.data.starType) : '?'}</td>
           <td class="num">${ly.toFixed(1)}</td><td>${known}</td><td class="num">${age === null ? '-' : known === 'here' ? 'live' : `${age} y`}</td><td>${esc(notes)}</td><td class="num">${trip}</td></tr>`;
       });
     return `<h3>Stars by distance</h3><table><tr><th>Star</th><th>Type</th><th class="num">ly</th><th>Known</th><th class="num">Info age</th><th>Notable</th><th class="num">Trip</th></tr>${rows.join('')}</table>`;

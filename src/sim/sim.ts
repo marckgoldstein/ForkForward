@@ -12,7 +12,8 @@ import {
   TRAVEL_TIME,
   YEAR_MS,
 } from './config';
-import { makeCopy, pov, updateMemories } from './family';
+import { autoName, makeCopy, pov, reconcile, updateMemories } from './family';
+import { nameOf } from './names';
 import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
@@ -260,6 +261,13 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
       events.push({ time: t, type: 'survey.finished', replicantId: r.id, ...res });
       break;
     }
+    case 'reconcile': {
+      const o = state.replicants.find((x) => x.id === p.withId);
+      const ok = !!o && !o.transit && o.systemId === r.systemId;
+      const res = ok ? reconcile(state, r, o!) : { names: 0, stars: 0, theirNames: 0 };
+      events.push({ time: t, type: 'reconcile.finished', replicantId: r.id, withId: p.withId, ok, ...res });
+      break;
+    }
     case 'salvage': {
       const d = state.galaxy.derelicts.find((x) => x.id === p.derelictId);
       const found = !!d && d.goneAt === null;
@@ -290,6 +298,7 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
     case 'build':
       applyBuild(state, r, p.buildId, p.bodyId, p.operationId);
       events.push({ time: t, type: 'build.finished', replicantId: r.id, buildId: p.buildId, bodyId: p.bodyId });
+      if (p.buildId === 'operation' && p.bodyId && r.id !== state.pov) events.push(...autoName(state, r, p.bodyId, 0.5, 0));
       if (p.buildId === 'copyImprint') {
         const child = makeCopy(state, r);
         events.push({ time: t, type: 'copy.finished', replicantId: r.id, childId: child.id });
@@ -354,7 +363,9 @@ function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimE
   r.hold = { metals: 0, volatiles: 0, rare: 0 };
   const actual = snapshotAt(state, sys.id, now);
   learn(state, r, sys.id, { level: 'visited', asOf: now, observedAt: now, data: actual });
-  const notes = old ? differences(old.data, actual) : [];
+  const notes = old ? differences(old.data, actual, (id) => nameOf(state, id, r.id)) : [];
+  // Copies you are not inhabiting give things their own names.
+  if (r.id !== state.pov) events.push(...autoName(state, r, sys.id, 0.25, 0.6));
   const gone = old?.data.derelict && !actual.derelict ? state.galaxy.derelicts.filter((d) => d.systemId === sys.id && d.goneBy === 'taken' && d.goneAt !== null && d.goneAt > old.asOf) : [];
   if (gone.length) notes.push('someone left tool marks');
   events.push({

@@ -132,3 +132,6 @@ export const UPGRADE_CHAIN = {
 
 /** Each level a copy is built with above 1 adds this share of that upgrade's normal cost and time. */
 export const COPY_UPGRADE_FACTOR = 0.25;
+
+/** An info Reconcile between two copies in the same system: they swap star data, copy sightings and names. */
+export const RECONCILE_TIME = 10 * MIN;

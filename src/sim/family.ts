@@ -1,6 +1,8 @@
 import { BuildId, COPY_UPGRADE_FACTOR, Cost, Resource, UPGRADE_CHAIN, BUILDS } from './config';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
+import { NAME_POOLS, nameOf } from './names';
+import { learn } from './galaxy';
 import type { Components, Drone, GameState, Replicant } from './state';
 
 // POC 3: copies, who you are, and what each copy remembers of the others.
@@ -86,20 +88,20 @@ function roll(state: GameState): number {
 }
 
 /** A nickname from one of the original's interests, not yet used in the family. */
-function pickNickname(state: GameState): string {
+function pickNickname(state: GameState): { name: string; interest: string } {
   const used = new Set(state.replicants.map((r) => r.name));
-  const pool = state.family.interests.flatMap((i) => INTERESTS[i] ?? []);
-  const free = pool.filter((n) => !used.has(n));
+  const pool = state.family.interests.flatMap((i) => (INTERESTS[i] ?? []).map((name) => ({ name, interest: i })));
+  const free = pool.filter((n) => !used.has(n.name));
   if (free.length) return free[Math.floor(roll(state) * free.length)]!;
-  const base = pool[Math.floor(roll(state) * pool.length)] ?? 'Copy';
+  const base = pool[Math.floor(roll(state) * pool.length)] ?? { name: 'Copy', interest: 'astronomy' };
   let k = 2;
-  while (used.has(`${base} ${k}`)) k++;
-  return `${base} ${k}`;
+  while (used.has(`${base.name} ${k}`)) k++;
+  return { name: `${base.name} ${k}`, interest: base.interest };
 }
 
 /** A short "what it's doing" line, from the replicant's jobs. */
 export function doingText(state: GameState, r: Replicant): string {
-  if (r.transit) return `travelling to ${state.systems.find((s) => s.id === r.transit!.toSystemId)?.name ?? 'another star'}`;
+  if (r.transit) return `travelling to ${nameOf(state, r.transit.toSystemId)}`;
   const running = state.jobs.filter((j) => j.ownerId === r.id && j.status === 'running');
   const parts: string[] = [];
   for (const j of running) {
@@ -143,9 +145,12 @@ export function rememberDeparture(state: GameState, r: Replicant, toName: string
 export function makeCopy(state: GameState, parent: Replicant): Replicant {
   const n = state.replicants.length + 1;
   const now = state.clock.simTimeMs;
+  const nick = pickNickname(state);
   const child: Replicant = {
     id: `r${n}`,
-    name: pickNickname(state),
+    name: nick.name,
+    interest: nick.interest,
+    names: structuredClone(parent.names),
     systemId: parent.systemId,
     location: parent.location,
     components: { ...(parent.copySpec ?? COPY_BASE) },
@@ -202,4 +207,66 @@ export function switchPov(state: GameState, rid: string): number {
   const seen = (state.inhabited ??= [state.replicants[0]!.id]);
   if (!seen.includes(rid)) seen.push(rid);
   return since;
+}
+
+/**
+ * A copy you are not inhabiting names things it finds: with chance `pTarget` it names `targetId`
+ * (a star or body), and with chance `pBody` one unnamed body of the system `targetId` (if a star).
+ */
+export function autoName(state: GameState, r: Replicant, targetId: string, pTarget: number, pBody: number): SimEvent[] {
+  const pool = NAME_POOLS[r.interest] ?? NAME_POOLS.astronomy!;
+  const used = new Set(Object.values(r.names).map((n) => n.name));
+  const free = pool.filter((n) => !used.has(n));
+  const out: SimEvent[] = [];
+  const give = (id: string) => {
+    if (r.names[id] || !free.length) return;
+    const name = free.splice(Math.floor(roll(state) * free.length), 1)[0]!;
+    r.names[id] = { name, by: r.id, at: state.clock.simTimeMs };
+    out.push({ time: state.clock.simTimeMs, type: 'name.given', replicantId: r.id, targetId: id, name });
+  };
+  if (roll(state) < pTarget) give(targetId);
+  const sys = state.systems.find((s) => s.id === targetId);
+  if (sys && roll(state) < pBody) {
+    const unnamed = sys.bodies.filter((b) => !r.names[b.id]);
+    if (unnamed.length) give(unnamed[Math.floor(roll(state) * unnamed.length)]!.id);
+  }
+  return out;
+}
+
+/**
+ * Info Reconcile between two copies in the same system: both end up with the newest star data,
+ * the newest sightings of other copies, and each other's names (the more recent name wins).
+ * Returns what `a` learned (names, stars) and how many names `b` learned.
+ */
+export function reconcile(state: GameState, a: Replicant, b: Replicant): { names: number; stars: number; theirNames: number } {
+  const mergeNames = (to: Replicant, from: Replicant): number => {
+    let n = 0;
+    for (const [id, given] of Object.entries(from.names)) {
+      const mine = to.names[id];
+      if (!mine || (given.at > mine.at && mine.name !== given.name)) { to.names[id] = { ...given }; n++; }
+    }
+    return n;
+  };
+  const mergeStars = (to: Replicant, from: Replicant): number => {
+    let n = 0;
+    for (const [sysId, k] of Object.entries(state.knowledge[from.id] ?? {})) {
+      const before = state.knowledge[to.id]?.[sysId]?.asOf;
+      learn(state, to, sysId, structuredClone(k));
+      if (state.knowledge[to.id]?.[sysId]?.asOf !== before) n++;
+    }
+    return n;
+  };
+  const mergeMemory = (to: Replicant, from: Replicant) => {
+    for (const [id, m] of Object.entries(from.memory)) {
+      if (id === to.id) continue;
+      if (!to.memory[id] || m.asOf > to.memory[id]!.asOf) to.memory[id] = { ...m };
+    }
+  };
+  const names = mergeNames(a, b);
+  const theirNames = mergeNames(b, a);
+  const stars = mergeStars(a, b);
+  mergeStars(b, a);
+  mergeMemory(a, b);
+  mergeMemory(b, a);
+  return { names, stars, theirNames };
 }

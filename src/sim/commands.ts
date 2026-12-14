@@ -1,4 +1,5 @@
-import { BUILDS, BuildId, Cost, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, TRAVEL_TIME } from './config';
+import { BUILDS, BuildId, Cost, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, TRAVEL_TIME } from './config';
+import { nameOf } from './names';
 import { CopySpec, copySpecExtra, copySpecProblem, rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
 import { Distance, DroneDirective, GameState, JobPayload } from './state';
@@ -12,7 +13,9 @@ export type Command =
   | { type: 'setDirective'; droneId: string; directive: DroneDirective }
   | { type: 'survey'; replicantId: string }
   | { type: 'salvage'; replicantId: string }
-  | { type: 'jump'; replicantId: string; systemId: string };
+  | { type: 'jump'; replicantId: string; systemId: string }
+  | { type: 'rename'; replicantId: string; targetId: string; name: string }
+  | { type: 'reconcile'; replicantId: string; withId: string };
 
 export type Result = { ok: true } | { ok: false; error: string };
 
@@ -83,7 +86,7 @@ export function apply(state: GameState, cmd: Command): Result {
       from.storageCap = Math.max(from.storageCap ?? 0, cap);
       // Leaving freezes what we know of this system; it ages from now on.
       (state.knowledge[r.id] ??= {})[from.id] = { level: 'visited', asOf: now, observedAt: now, data: snapshotAt(state, from.id, now) };
-      rememberDeparture(state, r, to.name);
+      rememberDeparture(state, r, nameOf(state, to.id, r.id));
       const duration = tripTimeMs(r, ly);
       r.transit = { fromSystemId: from.id, toSystemId: to.id, departAt: now, arriveAt: now + duration };
       r.location = null;
@@ -165,6 +168,25 @@ export function apply(state: GameState, cmd: Command): Result {
         return fail('Finish the current trip or scan first');
       }
       queueJob(state, r.id, travelTime(b.distance), { kind: 'travel', toBodyId: b.id });
+      return { ok: true };
+    }
+    case 'rename': {
+      const r = replicant(state, cmd.replicantId);
+      const isStar = state.systems.some((s) => s.id === cmd.targetId);
+      if (isStar && r.systemId !== cmd.targetId) return fail('You can only rename a star while you are there');
+      if (!isStar && r.location !== cmd.targetId) return fail('You can only rename a body while orbiting it');
+      const name = cmd.name.trim().slice(0, 32);
+      if (!name) delete r.names[cmd.targetId]; // back to the default designation
+      else r.names[cmd.targetId] = { name, by: r.id, at: state.clock.simTimeMs };
+      return { ok: true };
+    }
+    case 'reconcile': {
+      const r = replicant(state, cmd.replicantId);
+      const o = state.replicants.find((x) => x.id === cmd.withId);
+      if (!o || o === r) return fail('Pick another copy');
+      if (o.transit || o.systemId !== r.systemId) return fail(`${o.name} must be in this system`);
+      if (state.jobs.some((j) => j.payload.kind === 'reconcile' && (j.ownerId === r.id || j.ownerId === o.id))) return fail('A Reconcile is already running');
+      queueJob(state, r.id, RECONCILE_TIME, { kind: 'reconcile', withId: o.id });
       return { ok: true };
     }
     case 'setDirective': {

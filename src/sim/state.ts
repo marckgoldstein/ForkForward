@@ -1,14 +1,18 @@
 import { BodyType, BuildId, COMPONENTS, POC2_START, POC3_START, Resource, START } from './config';
 import { CopyMemory, DEFAULT_FAMILY } from './family';
+import { bodyClass, defaultBodyNames } from './names';
 import { applyDueChanges, generateGalaxy, skySurvey, StarKnowledge, Derelict, GalaxyChange, StarType } from './galaxy';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
 
-export const SAVE_VERSION = 3;
+export const SAVE_VERSION = 4;
 export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
 export type ScanLevel = 0 | 1 | 2;
+export type BodyClass = 'Mercurian' | 'terrestrial' | 'super-Earth' | 'Neptunian ice giant' | 'Jovian gas giant' | 'icy moon' | 'ice world' | 'Plutoid dwarf planet' | 'asteroid belt';
+/** A name a copy gave (or learned for) a star or body. */
+export interface GivenName { name: string; by: string; at: number }
 
 export interface Body {
   id: string;
@@ -17,6 +21,8 @@ export interface Body {
   distance: Distance;
   deposits: Record<Resource, number>;
   scanLevel: ScanLevel;
+  /** Scientific class, from type and size (Jovian gas giant, super-Earth, ...). */
+  cls: BodyClass;
   /** Sim time an unknown miner stripped this belt, if it happened. */
   strippedAt?: number;
   /** Sim time a stellar flare scorched this body, if it happened. */
@@ -72,6 +78,10 @@ export interface Replicant {
   lastInhabitedAt: number;
   /** What this copy remembers of each other copy. */
   memory: Record<string, CopyMemory>;
+  /** Names this copy uses for stars and bodies (its own, or learned through a Reconcile). */
+  names: Record<string, GivenName>;
+  /** The original's interest this copy's nickname came from (themes the names it gives). */
+  interest: string;
 }
 
 export interface Operation {
@@ -102,7 +112,8 @@ export type JobPayload =
   | { kind: 'droneTravel'; droneId: string; operationId: string }
   | { kind: 'survey' }
   | { kind: 'salvage'; derelictId: string }
-  | { kind: 'jump'; fromSystemId: string; toSystemId: string };
+  | { kind: 'jump'; fromSystemId: string; toSystemId: string }
+  | { kind: 'reconcile'; withId: string };
 
 export interface Job {
   id: string;
@@ -154,14 +165,16 @@ export interface GameState {
   knowledge: Record<string, Record<string, StarKnowledge>>;
 }
 
-const BODY_TEMPLATES: { name: string; type: BodyType; distance: Distance }[] = [
-  { name: 'Inner II', type: 'rocky', distance: 'near' },
-  { name: 'Inner III', type: 'rocky', distance: 'near' },
-  { name: 'Belt', type: 'belt', distance: 'mid' },
-  { name: 'Giant', type: 'gas', distance: 'far' },
-  { name: 'Icy moon', type: 'icy', distance: 'far' },
-  { name: 'Far dwarf', type: 'dwarf', distance: 'veryFar' },
+const BODY_TEMPLATES: { type: BodyType; distance: Distance }[] = [
+  { type: 'rocky', distance: 'near' },
+  { type: 'rocky', distance: 'near' },
+  { type: 'belt', distance: 'mid' },
+  { type: 'gas', distance: 'far' },
+  { type: 'icy', distance: 'far' },
+  { type: 'dwarf', distance: 'veryFar' },
 ];
+/** The home star's default name (the player can rename it while there). */
+export const HOME_STAR = 'Home';
 
 export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1', family: Family = DEFAULT_FAMILY): GameState {
   let rng = seed >>> 0;
@@ -171,9 +184,11 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
     return v;
   };
 
+  const homeNames = defaultBodyNames(HOME_STAR, BODY_TEMPLATES);
   const bodies: Body[] = BODY_TEMPLATES.map((t, i) => ({
     id: `b${i + 1}`,
-    name: t.name,
+    name: homeNames[i]!,
+    cls: 'terrestrial' as BodyClass,
     type: t.type,
     distance: t.distance,
     scanLevel: 0,
@@ -195,7 +210,8 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
     state: 'idle',
   }));
 
-  const home: StarSystem = { id: 's1', name: 'Home system', stockpile: { ...START.stock }, bodies, x: 0, y: 0, starType: 'yellow' };
+  for (const b of bodies) b.cls = bodyClass(b.type, b.type === 'gas' || b.type === 'icy' ? b.deposits.volatiles / 4000 : b.deposits.metals / 5000);
+  const home: StarSystem = { id: 's1', name: HOME_STAR, stockpile: { ...START.stock }, bodies, x: 0, y: 0, starType: 'yellow' };
   const galaxy = generateGalaxy(seed);
 
   const state: GameState = {
@@ -226,6 +242,8 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
         bornAt: 0,
         lastInhabitedAt: 0,
         memory: {},
+        names: {},
+        interest: family.interests[0] ?? 'astronomy',
       },
     ],
     systems: [home, ...galaxy.systems],
@@ -265,6 +283,12 @@ export function migrate(s: GameState): GameState | null {
     s.narrators = { r1: old.narrator ?? { fired: {}, since: {} } };
     delete old.narrator;
     s.version = 3;
+  }
+  if (s.version === 3) {
+    // Names and body classes arrived after this save; keep its old names.
+    for (const r of s.replicants) { r.names ??= {}; r.interest ??= s.family.interests[0] ?? 'astronomy'; }
+    for (const sys of s.systems) for (const b of sys.bodies) b.cls ??= bodyClass(b.type, 1);
+    s.version = 4;
   }
   return s.version === SAVE_VERSION ? s : null;
 }
