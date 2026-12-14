@@ -41,3 +41,6 @@ textarea { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid
 .starpanel .age { color: #f0b72f; }
 .start { max-width: 640px; margin: 60px auto; }
 .start .choice { border: 1px solid #30363d; border-radius: 6px; padding: 8px 16px 12px; margin: 12px 0; }
+.toast { position: fixed; bottom: 16px; right: 16px; max-width: 460px; padding: 8px 12px; border-radius: 6px; background: #0f2a1a; border: 1px solid #3fb950; color: #e6edf3; box-shadow: 0 4px 16px rgba(0,0,0,.5); z-index: 10; }
+.toast.bad { background: #3d1d1d; border-color: #f85149; }
+.toast button.x { border: none; background: none; color: #8b949e; padding: 0 4px; }

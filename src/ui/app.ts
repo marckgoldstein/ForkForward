@@ -21,9 +21,12 @@ const R = 'r1';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false });
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false });
+
+/** How long a confirmation popup stays up (real ms). */
+const TOAST_MS = 8_000;
 
 export class App {
   private state: GameState;
@@ -104,9 +107,10 @@ export class App {
   private run(cmd: Command): void {
     this.step();
     const res = apply(this.state, cmd);
-    this.ui.flash = res.ok ? null : res.error;
+    this.ui.flash = null;
     record(this.state, 'command', { ...cmd, ok: res.ok, error: res.ok ? undefined : res.error }, this.now());
-    this.step(); // let queued jobs start right away
+    this.afterEvents(advance(this.state, this.state.clock.simTimeMs)); // let queued jobs start right away
+    this.toast(res.ok ? this.confirmText(cmd) : `Couldn't do that: ${res.error}.`, res.ok);
     this.save();
     this.render();
   }
@@ -121,10 +125,12 @@ export class App {
     const [a, b] = arg.split('|');
     switch (act) {
       case 'screen':
+        if (el.closest('.toast')) this.ui.toast = null;
         if (el.closest('.digest')) { record(this.state, 'digest.fix', { to: a }, this.now()); this.ui.digest = null; }
         this.ui.screen = a as Screen; if (b) this.ui.selectedBody = b; this.ui.flash = null;
         record(this.state, 'screen', { screen: a }, this.now());
         break;
+      case 'toast-close': this.ui.toast = null; break;
       case 'filter': this.ui.logFilter = a as LogFilter; break;
       case 'skip': {
         // Testing tool: jump the whole simulation forward to when this job ends.
@@ -132,9 +138,12 @@ export class App {
         const job = this.state.jobs.find((j) => j.id === a && j.status === 'running');
         if (job) {
           record(this.state, 'debug.skip', { jobId: job.id, skippedMs: Math.round(job.endsAt - this.state.clock.simTimeMs) }, this.now());
-          this.afterEvents(advance(this.state, job.endsAt));
+          const done = advance(this.state, job.endsAt);
+          this.afterEvents(done);
           this.step();
           this.save();
+          const first = done.map((e) => eventText(this.state, e)).find(Boolean);
+          this.toast(`Skipped ahead to ${formatGameDate(this.state.clock.simTimeMs)}. ${first ?? ''}`.trim());
         }
         break;
       }
@@ -143,6 +152,7 @@ export class App {
         const ev = startFramejack(this.state, this.now());
         this.afterEvents(ev);
         record(this.state, 'framejack', { ok: ev.length > 0 }, this.now());
+        this.toast(ev.length ? 'Framejacking: the clock runs 3x for the next 10 minutes.' : 'No framejack charge available.', ev.length > 0);
         this.save();
         break;
       }
@@ -184,6 +194,43 @@ export class App {
     this.render();
   }
 
+  private toast(text: string, ok = true): void {
+    this.ui.toast = { text, ok, at: this.now() };
+  }
+
+  /** "X in progress" text for a command that just succeeded, read from the job it created. */
+  private confirmText(cmd: Command): string {
+    const s = this.state;
+    const r = s.replicants[0]!;
+    const newest = [...s.jobs].reverse();
+    const timing = (kind: string) => {
+      const j = newest.find((x) => x.payload.kind === kind);
+      if (!j) return 'in progress';
+      return j.status === 'running' ? `in progress, ${this.remaining(j.endsAt)} left` : 'queued, starts when the current one finishes';
+    };
+    switch (cmd.type) {
+      case 'queueBuild': {
+        const j = newest.find((x) => x.payload.kind === 'build' && x.payload.buildId === cmd.buildId);
+        const when = !j ? 'in progress' : j.status === 'running' ? `in progress, ${this.remaining(j.endsAt)} left` : `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))} once the fabricator is free)`;
+        return `${BUILD_NAMES[cmd.buildId]} ${when}. Cost paid: ${costText(cmd.buildId)}.`;
+      }
+      case 'scan': return `${cmd.level === 2 ? 'Deep' : 'Surface'} scan of ${bodyName(s, cmd.bodyId)} ${timing('scan')}.`;
+      case 'travel': return `Travelling to ${bodyName(s, cmd.bodyId)}: ${timing('travel')}.`;
+      case 'survey': return `Sky survey ${timing('survey')}.`;
+      case 'salvage': return `Salvage ${timing('salvage')}.`;
+      case 'jump': return `Departed for ${systemName(s, cmd.systemId)}. Arriving in ${r.transit ? this.remaining(r.transit.arriveAt) : '?'} real time.`;
+      case 'assignDrone': return cmd.operationId === null ? `Drone ${cmd.droneId} unassigned. It will ride along on the next interstellar trip.` : `Drone ${cmd.droneId} flying to ${bodyName(s, s.operations.find((o) => o.id === cmd.operationId)?.bodyId)}.`;
+      case 'setDirective': return `Drone ${cmd.droneId} will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
+    }
+  }
+
+  private toastView(): string {
+    const t = this.ui.toast;
+    if (!t || this.now() - t.at > TOAST_MS) return '';
+    const link = t.ok && this.ui.screen !== 'bridge' ? ` ${this.btn('Check the Bridge', 'screen', 'bridge')}` : t.ok ? ' <span class="quiet">Progress is under Jobs below.</span>' : '';
+    return `<div class="toast ${t.ok ? 'ok' : 'bad'}" role="status"><span>${t.ok ? '✓' : '!'} ${esc(t.text)}</span>${link} <button class="x" data-act="toast-close" aria-label="Dismiss">×</button></div>`;
+  }
+
   private startNew(start: StartKind): void {
     localStorage.removeItem(SAVE_KEY);
     this.state = newGame(Math.floor(Math.random() * 2 ** 31), this.now(), start);
@@ -218,6 +265,7 @@ export class App {
     this.root.innerHTML =
       this.topBar() +
       (this.ui.flash ? `<div class="flash">${esc(this.ui.flash)}</div>` : '') +
+      this.toastView() +
       `<main>${screens[this.ui.screen]()}</main>` +
       (this.ui.digest ? this.digestView(this.ui.digest) : '');
     void s;
