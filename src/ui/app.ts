@@ -8,6 +8,7 @@ import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, survey
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
 import { Digest, Screen, digest, needsYou, poc2Progress, power } from './view-model';
 import { narrate } from './narrator';
+import { tipFor } from './tips';
 import { download, record } from './telemetry';
 
 const SURVEY_AFTER_MS = 2 * 60_000;
@@ -32,6 +33,8 @@ export class App {
   private state: GameState;
   private ui: UiState = freshUi();
   private sessionStart = 0;
+  private tipEl: HTMLDivElement = document.createElement('div');
+  private mouse: { x: number; y: number } | null = null;
 
   constructor(private root: HTMLElement, private now: () => number = Date.now) {
     const loaded = this.load();
@@ -50,6 +53,14 @@ export class App {
     record(this.state, 'session.start', { awayMs: away, newGame: !loaded }, this.now());
     this.ui.selectedBody = this.state.replicants[0]!.location;
     root.addEventListener('click', (e) => this.onClick(e));
+    // Tooltips: one floating box, re-resolved from the mouse position so it survives the 1s redraw
+    // and works on disabled buttons (which get no mouse events of their own).
+    this.tipEl.className = 'tip';
+    this.tipEl.setAttribute('role', 'tooltip');
+    document.body.appendChild(this.tipEl);
+    document.addEventListener('mousemove', (e) => { this.mouse = { x: e.clientX, y: e.clientY }; this.updateTip(); });
+    document.addEventListener('mouseleave', () => { this.mouse = null; this.updateTip(); });
+    addEventListener('scroll', () => this.updateTip(), { passive: true });
     setInterval(() => {
       this.step();
       // Don't redraw under the player's cursor while they type in the survey.
@@ -208,6 +219,22 @@ export class App {
     return total;
   }
 
+  private updateTip(): void {
+    const m = this.mouse;
+    const hit = m ? document.elementFromPoint(m.x, m.y)?.closest<HTMLElement | SVGElement>('[data-act]') : null;
+    const text = hit && this.root.contains(hit)
+      ? tipFor(this.state, hit.dataset.act ?? '', hit.dataset.arg ?? '', (hit.textContent ?? '').trim().replace(/\s+/g, ' '), hit.hasAttribute('disabled'))
+      : null;
+    if (!text || !m) { this.tipEl.style.display = 'none'; return; }
+    if (this.tipEl.textContent !== text) this.tipEl.textContent = text;
+    this.tipEl.style.display = 'block';
+    const w = this.tipEl.offsetWidth, h = this.tipEl.offsetHeight;
+    const x = Math.min(m.x + 14, innerWidth - w - 8);
+    const y = m.y + 20 + h > innerHeight ? m.y - h - 12 : m.y + 20;
+    this.tipEl.style.left = `${Math.max(8, x)}px`;
+    this.tipEl.style.top = `${Math.max(8, y)}px`;
+  }
+
   private toast(text: string, ok = true): void {
     this.ui.toast = { text, ok, at: this.now() };
   }
@@ -275,13 +302,14 @@ export class App {
   render(): void {
     const s = this.state;
     const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), log: () => this.log() };
-    if (this.ui.chooseStart) { this.root.innerHTML = this.startChooser(); return; }
+    if (this.ui.chooseStart) { this.root.innerHTML = this.startChooser(); this.updateTip(); return; }
     this.root.innerHTML =
       this.topBar() +
       (this.ui.flash ? `<div class="flash">${esc(this.ui.flash)}</div>` : '') +
       this.toastView() +
       `<main>${screens[this.ui.screen]()}</main>` +
       (this.ui.digest ? this.digestView(this.ui.digest) : '');
+    this.updateTip();
     void s;
   }
 

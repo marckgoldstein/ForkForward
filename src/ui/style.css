@@ -44,3 +44,4 @@ textarea { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid
 .toast { position: fixed; bottom: 16px; right: 16px; max-width: 460px; padding: 8px 12px; border-radius: 6px; background: #0f2a1a; border: 1px solid #3fb950; color: #e6edf3; box-shadow: 0 4px 16px rgba(0,0,0,.5); z-index: 10; }
 .toast.bad { background: #3d1d1d; border-color: #f85149; }
 .toast button.x { border: none; background: none; color: #8b949e; padding: 0 4px; }
+.tip { position: fixed; display: none; max-width: 380px; padding: 8px 10px; background: #161b22; border: 1px solid #58a6ff; border-radius: 6px; color: #e6edf3; font-size: 13px; line-height: 1.45; white-space: pre-line; pointer-events: none; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.5); }

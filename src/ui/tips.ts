@@ -1,0 +1,124 @@
+import { BUILDS, BuildId, DRIVE, POWER_DRAW, SALVAGE_TIME, SCAN_TIME, STANDALONE_REACTOR_POWER, SURVEY, YEAR_MS } from '../sim/config';
+import { formatAge, formatDuration } from '../sim/clock';
+import { travelTime } from '../sim/commands';
+import { distanceLy, fuelFor, knowledgeOf, surveyRange, tripTimeMs } from '../sim/galaxy';
+import { cargoCap, fabricatorSpeed } from '../sim/sim';
+import { GameState } from '../sim/state';
+import { BUILD_NAMES, bodyName, costText } from './text';
+
+// Verbose hover help for every clickable thing. Built at hover time from the element's
+// data-act / data-arg, so tips always match the live state.
+
+const BUILD_WHAT: Record<BuildId, string> = {
+  operation: 'A mining hub on the body the ship is orbiting. Drones assigned to it mine that body. It has 2 drone slots and needs power: the ship powers it while orbiting here, or a standalone reactor powers it when you leave.',
+  operationExpansion: 'Adds 2 more drone slots to this operation.',
+  standaloneReactor: `A fusion reactor at this operation giving ${STANDALONE_REACTOR_POWER} power, so its drones keep mining after the ship leaves. Without one, the operation stops when you go.`,
+  generalDrone: 'A general mining drone. It mines whatever the body offers: metals on rocky worlds and belts, volatiles on gas giants and icy worlds, and a little rare on deep-scanned belts and dwarfs. Draws 1 power.',
+  extractorDrone: 'A specialist drone that mines only rare elements, about 2.5x faster than a general drone, on deep-scanned belts and dwarf planets. Draws 2 power. Needs Sensors 2.',
+  droneBay2: 'Lets the ship control 4 drones instead of 2.',
+  droneBay3: 'Lets the ship control 6 drones.',
+  cargo2: 'Raises the stockpile cap to 1500 of each resource (from 600). Anything mined past the cap is lost. Also how much the ship carries on interstellar trips.',
+  cargo3: 'Raises the stockpile cap to 4000 of each resource.',
+  reactor2: 'Ship reactor to 10 power (from 6). Ship power runs the fabricator (2), scans and surveys (1), and drones at the body the ship orbits.',
+  reactor3: 'Ship reactor to 15 power.',
+  sensors2: 'Unlocks deep scans (which reveal rare elements) and extractor drones. Sky survey range grows to 14 light-years.',
+  sensors3: 'Scan any body in the system from anywhere, and sky surveys reach 20 light-years.',
+  fabricator2: 'Builds 1.5x faster, and is required to build the copy.',
+  fabricator3: 'Builds 2x faster.',
+  computer2: 'Raises the framejack charge cap from 4 to 8.',
+  drive2: `Interstellar drive at ${DRIVE.speedC[1]}c. Unlocks travel between stars on the Star map. Trips cost ${DRIVE.fuelPerLy} volatiles per light-year.`,
+  drive3: `Doubles interstellar speed to ${DRIVE.speedC[2]}c, halving trip times.`,
+  copyHull: 'Stage 1 of 3 of the copy: the hull. Stages must be built in order.',
+  copySystems: 'Stage 2 of 3 of the copy: reactor, drive and sensors for the new ship.',
+  copyImprint: 'Stage 3 of 3: imprint a copy of your mind into the new ship. Finishing this completes POC 1.',
+};
+
+const SCREENS: Record<string, string> = {
+  bridge: 'Bridge: what needs you, running jobs with time left, trip progress and recent events.',
+  ship: 'Ship: upgrade components (reactor, drone bay, fabricator, sensors, cargo, computer, drive), build drones and the copy.',
+  system: 'System: the bodies in the system the ship is in, what you know about their deposits, operations, mining rates, drones and salvage.',
+  map: 'Star map: nearby stars, how old your information about each one is, sky surveys and interstellar travel.',
+  log: 'Log: the replicant\'s journal and event history, plus settings, exports and New game.',
+};
+
+function buildTip(state: GameState, id: BuildId): string {
+  const r = state.replicants[0]!;
+  const time = formatDuration(BUILDS[id].timeMs / fabricatorSpeed(r));
+  return `${BUILD_NAMES[id]}: ${BUILD_WHAT[id]}\n\nCost: ${costText(id) || 'free'}, paid when you queue it. Build time: ${time} at your fabricator speed. Uses ${POWER_DRAW.fabricator} ship power while building. One build runs at a time; more wait in the queue.`;
+}
+
+export function tipFor(state: GameState, act: string, arg: string, label: string, disabled: boolean): string | null {
+  const r = state.replicants[0]!;
+  const [a, b] = arg.split('|');
+  let tip: string | null = null;
+  switch (act) {
+    case 'screen': tip = SCREENS[a ?? ''] ?? null; break;
+    case 'build': tip = buildTip(state, a as BuildId); break;
+    case 'scan':
+      tip = b === '2'
+        ? `Deep scan of ${bodyName(state, a)}: reveals rare elements so drones can mine them. Takes ${formatDuration(SCAN_TIME.deep)} and ${POWER_DRAW.scan} power. Needs Sensors 2 and the ship orbiting the body (Sensors 3 scans from anywhere).`
+        : `Surface scan of ${bodyName(state, a)}: shows its metals and volatiles. Takes ${formatDuration(SCAN_TIME.surface)} and ${POWER_DRAW.scan} power. The ship must be orbiting it (unless you have Sensors 3).`;
+      break;
+    case 'travel': {
+      const body = state.systems.flatMap((s) => s.bodies).find((x) => x.id === a);
+      tip = `Fly the ship to ${bodyName(state, a)} within this system${body ? `, ${formatDuration(travelTime(body.distance))}` : ''}. Operations here with no standalone reactor lose power when the ship leaves.`;
+      break;
+    }
+    case 'assign':
+      tip = b === 'none'
+        ? 'Pull this drone off its operation. Idle drones mine nothing, but they ride along on interstellar trips.'
+        : `Send this drone to the ${bodyName(state, state.operations.find((o) => o.id === b)?.bodyId)} operation. It flies there (half the ship's travel time) and starts mining if the operation has a free slot and power.`;
+      break;
+    case 'directive':
+      tip = b === 'keepMining'
+        ? 'Directive is "move when empty": when this body runs out, the drone moves itself to the richest operation with room. Click to switch to "stay put".'
+        : 'Directive is "stay put": the drone stays even when the body runs out. Click to switch to "move when empty".';
+      break;
+    case 'skip': tip = 'Testing tool: jump the whole simulation forward to the moment this job finishes. Everything else (mining, other jobs, the galaxy) advances by the same amount.'; break;
+    case 'framejack': tip = 'Framejack: spend 1 charge to run the clock at 3x for the next 10 real minutes. Charges build at 1 per hour up to your computer core\'s cap.'; break;
+    case 'setting':
+      tip = a === 'directivesOn'
+        ? 'Keep busy: drones follow their directives and builds queue up while you\'re away. Wait for me: one build at a time, no directives, so nothing happens without you.'
+        : 'Turn the framejacking mechanic on or off. Off, charges stop building.';
+      break;
+    case 'skysurvey':
+      tip = `Sky survey: observe every star within ${surveyRange(r)} ly (set by Sensors level). Takes ${formatDuration(SURVEY.timeMs)} and ${POWER_DRAW.scan} power. Light is slow: each star is seen as it was when its light left it, so a star 10 ly away shows how it looked 10 years ago. Newer light updates your map and the log notes what changed.`;
+      break;
+    case 'salvage': tip = `Salvage the derelict probe here: ${formatDuration(SALVAGE_TIME)}, adds its metals and rare elements to this system's stockpile. Derelicts can be taken by someone else, but not while you're in the system.`; break;
+    case 'jump': {
+      const sys = state.systems.find((x) => x.id === a);
+      if (!sys) break;
+      const here = state.systems.find((x) => x.id === r.systemId)!;
+      const ly = distanceLy(here, sys);
+      const t = tripTimeMs(r, ly);
+      tip = `Travel to ${sys.name}, ${ly.toFixed(1)} ly away.` + (r.components.drive < 2 ? ' Needs Drive 2.' :
+        ` Takes ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years). Fuel: ${fuelFor(ly)} volatiles, paid when you leave. The ship carries up to ${cargoCap(r)} of each resource from this stockpile, plus idle drones. Drones at operations stay behind; operations without a standalone reactor stop. All other jobs must be finished first.`);
+      break;
+    }
+    case 'star': case 'select-star': {
+      const sys = state.systems.find((x) => x.id === a);
+      if (!sys) break;
+      const k = knowledgeOf(state, r, sys.id);
+      tip = `${sys.name}: ${!k ? 'never observed' : !r.transit && r.systemId === sys.id ? 'you are here (current)' : `${k.level === 'visited' ? 'visited, notes' : 'sky data'} ${formatAge(k.asOf, state.clock.simTimeMs)}`}. Click for details and travel.`;
+      break;
+    }
+    case 'select': tip = `Select ${bodyName(state, a)} to see actions for it: travel, scans, operation, reactor, expansion.`; break;
+    case 'start':
+      tip = a === 'poc2'
+        ? 'POC 2: a developed home system and old sky data. Test exploration: sky surveys, light delay, interstellar trips, a changing galaxy.'
+        : 'POC 1: start from nothing with one drone. Test the idle loop toward the first copy (about 40 to 48 hours).';
+      break;
+    case 'newgame': tip = 'Delete this save and start over. You pick the POC 1 or POC 2 start.'; break;
+    case 'export-save': tip = 'Download the full save as a JSON file.'; break;
+    case 'export-telemetry': tip = 'Download playtest telemetry (actions, sessions, survey answers, arrivals) as a JSON file to share.'; break;
+    case 'filter': tip = a === 'log' ? 'Show only the replicant\'s journal entries.' : a === 'events' ? 'Show only events (builds, arrivals, power changes).' : 'Show journal entries and events together.'; break;
+    case 'survey': tip = 'Rate 1 (no) to 5 (very).'; break;
+    case 'survey-submit': tip = 'Send your answers to telemetry. Fill in every question first.'; break;
+    case 'survey-skip': tip = 'Skip the survey for this session.'; break;
+    case 'dismiss': tip = 'Close the summary and go to the game.'; break;
+    case 'toast-close': tip = 'Dismiss this message.'; break;
+  }
+  if (!tip) return null;
+  if (disabled) tip = `Unavailable now: ${label}.\n\n${tip}`;
+  return tip;
+}
