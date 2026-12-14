@@ -116,3 +116,19 @@ export const POC3_START = {
 export const POC2_START = {
   stock: { metals: 900, volatiles: 600, rare: 60 },
 } as const;
+
+// ---------- POC 3: building a copy at a chosen spec ----------
+
+/** The upgrade builds that take each component from level 1 to its next levels. */
+export const UPGRADE_CHAIN = {
+  reactor: ['reactor2', 'reactor3'],
+  droneBay: ['droneBay2', 'droneBay3'],
+  fabricator: ['fabricator2', 'fabricator3'],
+  sensors: ['sensors2', 'sensors3'],
+  cargo: ['cargo2', 'cargo3'],
+  computer: ['computer2'],
+  drive: ['drive2', 'drive3'],
+} as const satisfies Record<string, readonly BuildId[]>;
+
+/** Each level a copy is built with above 1 adds this share of that upgrade's normal cost and time. */
+export const COPY_UPGRADE_FACTOR = 0.25;

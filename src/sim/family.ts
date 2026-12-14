@@ -1,7 +1,7 @@
-import { BuildId } from './config';
+import { BuildId, COPY_UPGRADE_FACTOR, Cost, Resource, UPGRADE_CHAIN, BUILDS } from './config';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
-import type { Drone, GameState, Replicant } from './state';
+import type { Components, Drone, GameState, Replicant } from './state';
 
 // POC 3: copies, who you are, and what each copy remembers of the others.
 
@@ -39,8 +39,37 @@ const COLORS = ['#58a6ff', '#3fb950', '#d2a8ff', '#f0b72f', '#ff7b72', '#39c5cf'
 
 export const DEFAULT_FAMILY = { originalName: 'Replicant-1', interests: ['astronomy', 'tinkering', 'cooking'] };
 
-/** What a new copy is built with (POC 3 spec, decision 1). */
-export const COPY_KIT = { reactor: 1, droneBay: 1, fabricator: 1, sensors: 2, cargo: 1, computer: 1, drive: 2 } as const;
+export type CopySpec = Components;
+
+/** A copy built with no extra levels: everything at level 1. */
+export const COPY_BASE: CopySpec = { reactor: 1, droneBay: 1, fabricator: 1, sensors: 1, cargo: 1, computer: 1, drive: 1 };
+
+/**
+ * Extra cost and time for building a copy at `spec`: for every level above 1, a quarter of that
+ * upgrade's normal cost and time. No need to build the chain: the parent just needs the level itself.
+ */
+export function copySpecExtra(spec: CopySpec): { cost: Record<Resource, number>; timeMs: number } {
+  const cost: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+  let timeMs = 0;
+  for (const [comp, chain] of Object.entries(UPGRADE_CHAIN) as [keyof CopySpec, readonly BuildId[]][]) {
+    for (let lvl = 2; lvl <= spec[comp]; lvl++) {
+      const up = BUILDS[chain[lvl - 2]!];
+      for (const res of ['metals', 'volatiles', 'rare'] as Resource[]) cost[res] += ((up.cost as Cost)[res] ?? 0) * COPY_UPGRADE_FACTOR;
+      timeMs += up.timeMs * COPY_UPGRADE_FACTOR;
+    }
+  }
+  for (const res of ['metals', 'volatiles', 'rare'] as Resource[]) cost[res] = Math.round(cost[res]);
+  return { cost, timeMs };
+}
+
+/** Why `spec` is not allowed for this parent, or null if it is. */
+export function copySpecProblem(parent: Replicant, spec: CopySpec): string | null {
+  for (const comp of Object.keys(COPY_BASE) as (keyof CopySpec)[]) {
+    if (!Number.isInteger(spec[comp]) || spec[comp] < 1) return `Bad level for ${comp}`;
+    if (spec[comp] > parent.components[comp]) return `A copy can't have a better ${comp} than you (level ${parent.components[comp]})`;
+  }
+  return null;
+}
 
 /** What one replicant remembers of another: where and what it was doing when they last shared a system. */
 export interface CopyMemory { systemId: string; bodyId: string | null; doing: string; asOf: number }
@@ -119,7 +148,7 @@ export function makeCopy(state: GameState, parent: Replicant): Replicant {
     name: pickNickname(state),
     systemId: parent.systemId,
     location: parent.location,
-    components: { ...COPY_KIT },
+    components: { ...(parent.copySpec ?? COPY_BASE) },
     framejackCharge: 0,
     copyStage: 0,
     transit: null,
@@ -138,6 +167,7 @@ export function makeCopy(state: GameState, parent: Replicant): Replicant {
   const drone: Drone = { id: `d${state.nextId++}`, ownerId: child.id, systemId: child.systemId, kind: 'general', operationId: null, directive: 'moveWhenDepleted', state: 'idle' };
   state.drones.push(drone);
   parent.copyStage = 0; // free to build another
+  delete parent.copySpec;
   updateMemories(state);
   return child;
 }

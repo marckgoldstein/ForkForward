@@ -1,11 +1,11 @@
 import { BUILDS, BuildId, Cost, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, TRAVEL_TIME } from './config';
-import { rememberDeparture } from './family';
+import { CopySpec, copySpecExtra, copySpecProblem, rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
 import { Distance, DroneDirective, GameState, JobPayload } from './state';
 import { RESOURCES, body, cargoCap, maxDrones, newId, replicant, system } from './sim';
 
 export type Command =
-  | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string }
+  | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string; spec?: CopySpec }
   | { type: 'scan'; replicantId: string; bodyId: string; level: 1 | 2 }
   | { type: 'travel'; replicantId: string; bodyId: string }
   | { type: 'assignDrone'; droneId: string; operationId: string | null }
@@ -131,9 +131,20 @@ export function apply(state: GameState, cmd: Command): Result {
         operationId = op.id;
       }
 
-      if (!canAfford(sys.stockpile, def.cost)) return fail('Not enough resources');
-      for (const res of RESOURCES) sys.stockpile[res] -= def.cost[res as keyof typeof def.cost] ?? 0;
-      queueJob(state, r.id, def.timeMs, { kind: 'build', buildId: cmd.buildId, bodyId, operationId });
+      let cost: Cost = def.cost;
+      let timeMs: number = def.timeMs;
+      if (cmd.buildId === 'copySystems' && cmd.spec) {
+        // Building the copy above level 1: a quarter of each upgrade's cost and time, by component.
+        const problem = copySpecProblem(r, cmd.spec);
+        if (problem) return fail(problem);
+        const extra = copySpecExtra(cmd.spec);
+        cost = Object.fromEntries(RESOURCES.map((res) => [res, ((def.cost as Cost)[res] ?? 0) + extra.cost[res]])) as Cost;
+        timeMs += extra.timeMs;
+      }
+      if (!canAfford(sys.stockpile, cost)) return fail('Not enough resources');
+      for (const res of RESOURCES) sys.stockpile[res] -= cost[res] ?? 0;
+      if (cmd.buildId === 'copySystems') r.copySpec = cmd.spec ? { ...cmd.spec } : undefined;
+      queueJob(state, r.id, timeMs, { kind: 'build', buildId: cmd.buildId, bodyId, operationId });
       return { ok: true };
     }
     case 'scan': {

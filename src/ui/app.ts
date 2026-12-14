@@ -3,8 +3,8 @@ import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
 import { advance, cargoCap, operationRate, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
-import { GameState, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
-import { INTERESTS, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
+import { Components, GameState, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { COPY_BASE, INTERESTS, copySpecExtra, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
 import { Digest, Screen, digest, needsYou, poc2Progress, poc3Progress, power } from './view-model';
@@ -25,9 +25,9 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null });
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null });
 
 /** How long a confirmation popup stays up (real ms). */
 const TOAST_MS = 8_000;
@@ -226,7 +226,19 @@ export class App {
       }
       case 'arrived-close': this.ui.arrived = null; break;
       case 'dismiss': this.ui.digest = null; break;
-      case 'build': return this.run({ type: 'queueBuild', replicantId: this.state.pov, buildId: a as BuildId, operationId: b || undefined });
+      case 'build': return this.run({ type: 'queueBuild', replicantId: this.state.pov, buildId: a as BuildId, operationId: b || undefined, ...(a === 'copySystems' ? { spec: this.copySpec() } : {}) });
+      case 'spec': {
+        const spec = this.copySpec();
+        const me = pov(this.state).components;
+        if (a === 'parity') this.ui.copySpec = { ...me };
+        else if (a === 'bare') this.ui.copySpec = { ...COPY_BASE };
+        else {
+          const k = a as keyof Components;
+          spec[k] = Math.max(1, Math.min(me[k], spec[k] + Number(b)));
+          this.ui.copySpec = spec;
+        }
+        break;
+      }
       case 'scan': return this.run({ type: 'scan', replicantId: this.state.pov, bodyId: a!, level: Number(b) as 1 | 2 });
       case 'travel': return this.run({ type: 'travel', replicantId: this.state.pov, bodyId: a! });
       case 'assign': return this.run({ type: 'assignDrone', droneId: a!, operationId: b === 'none' ? null : b! });
@@ -268,6 +280,34 @@ export class App {
     this.tipEl.style.top = `${Math.max(8, y)}px`;
   }
 
+  /** The spec chosen for the next copy: parity by default, never above this copy's own levels. */
+  private copySpec(): Components {
+    const me = pov(this.state).components;
+    const want = this.ui.copySpec ?? me;
+    return Object.fromEntries((Object.keys(COPY_BASE) as (keyof Components)[]).map((k) => [k, Math.max(1, Math.min(me[k], want[k]))])) as unknown as Components;
+  }
+
+  private specPicker(): string {
+    const r = pov(this.state);
+    const locked = r.copyStage >= 2 || this.state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'build' && j.payload.buildId === 'copySystems');
+    const spec = locked ? r.copySpec ?? COPY_BASE : this.copySpec();
+    const names: Record<keyof Components, string> = { reactor: 'Reactor', droneBay: 'Drone bay', fabricator: 'Fabricator', sensors: 'Sensors', cargo: 'Cargo hold', computer: 'Computer core', drive: 'Drive' };
+    const rows = (Object.keys(names) as (keyof Components)[]).map((k) => {
+      const one = copySpecExtra({ ...COPY_BASE, [k]: spec[k] });
+      const extra = (['metals', 'volatiles', 'rare'] as Resource[]).filter((x) => one.cost[x]).map((x) => `${one.cost[x]}${x[0]!.toUpperCase()}`).join(' ');
+      const ctl = locked ? `${spec[k]}` : `${this.btn('−', 'spec', `${k}|-1`, spec[k] <= 1)} ${spec[k]} ${this.btn('+', 'spec', `${k}|1`, spec[k] >= r.components[k])}`;
+      return `<tr><td>${names[k]}</td><td>${ctl}</td><td class="num quiet">${r.components[k]}</td><td>${extra || '<span class="quiet">-</span>'}</td><td class="num">${one.timeMs ? formatDuration(one.timeMs / fabricatorSpeed(r)) : ''}</td></tr>`;
+    }).join('');
+    const total = copySpecExtra(spec);
+    const sys = BUILDS.copySystems;
+    const sum = (['metals', 'volatiles', 'rare'] as Resource[]).map((x) => [x, ((sys.cost as Partial<Record<Resource, number>>)[x] ?? 0) + total.cost[x]] as const).filter(([, v]) => v).map(([x, v]) => `${v}${x[0]!.toUpperCase()}`).join(' ');
+    return `<h3>Copy spec ${locked ? '<span class="quiet">(locked in: systems stage queued)</span>' : ''}</h3>
+      <p class="quiet">Build the copy with any component up to your own level. Each level above 1 adds a quarter of that upgrade's normal cost and time to the systems stage; the copy doesn't need the upgrade chain.</p>
+      ${locked ? '' : `<p>${this.btn('Match me (parity)', 'spec', 'parity')} ${this.btn('Bare (all level 1)', 'spec', 'bare')}</p>`}
+      <table><tr><th>Component</th><th>Copy gets</th><th class="num">You have</th><th>Extra cost</th><th class="num">Extra time</th></tr>${rows}</table>
+      <p>Systems stage at this spec: <b>${sum}</b>, ${formatDuration((sys.timeMs + total.timeMs) / fabricatorSpeed(r))}. Hull ${costText('copyHull')} and imprint ${costText('copyImprint')} are unchanged.</p>`;
+  }
+
   private toast(text: string, ok = true): void {
     this.ui.toast = { text, ok, at: this.now() };
   }
@@ -286,6 +326,11 @@ export class App {
       case 'queueBuild': {
         const j = newest.find((x) => x.payload.kind === 'build' && x.payload.buildId === cmd.buildId);
         const when = !j ? 'in progress' : j.status === 'running' ? `in progress, ${this.remaining(j.endsAt)} left` : `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))} once the fabricator is free)`;
+        if (cmd.spec) {
+          const ex = copySpecExtra(cmd.spec);
+          const paid = (['metals', 'volatiles', 'rare'] as Resource[]).map((x) => [x, ((BUILDS.copySystems.cost as Partial<Record<Resource, number>>)[x] ?? 0) + ex.cost[x]] as const).filter(([, v]) => v).map(([x, v]) => `${v}${x[0]!.toUpperCase()}`).join(' ');
+          return `${BUILD_NAMES[cmd.buildId]} ${when}. Cost paid: ${paid} (spec included).`;
+        }
         return `${BUILD_NAMES[cmd.buildId]} ${when}. Cost paid: ${costText(cmd.buildId)}.`;
       }
       case 'scan': return `${cmd.level === 2 ? 'Deep' : 'Surface'} scan of ${bodyName(s, cmd.bodyId)} ${timing('scan')}.`;
@@ -471,7 +516,7 @@ export class App {
        <td>${next ? `${costText(next)} · ${formatDuration(BUILDS[next].timeMs / fabricatorSpeed(r))}` : ''}</td><td>${next ? this.btn('Upgrade', 'build', next) : ''}</td></tr>`;
     const pick = <T>(lvl: number, list: T[]): T | null => list[lvl - 1] ?? null;
     const copyNext: BuildId | null = (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage] ?? null;
-    const copyQueued = this.state.jobs.filter((j) => j.payload.kind === 'build' && j.payload.buildId.startsWith('copy')).length;
+    const copyQueued = this.state.jobs.filter((j) => j.ownerId === r.id && j.payload.kind === 'build' && j.payload.buildId.startsWith('copy')).length;
     const stageName = ['not started', 'hull built', 'systems installed'][r.copyStage];
     const kids = this.state.replicants.filter((x) => x.parentId === r.id).map((x) => x.name);
     return `<h2>Ship</h2><table>
@@ -488,8 +533,9 @@ export class App {
     <p>${this.btn(`Build general drone (${costText('generalDrone')})`, 'build', 'generalDrone')}
        ${this.btn(`Build extractor drone (${costText('extractorDrone')})`, 'build', 'extractorDrone')}</p>
     <h2>Replication</h2>
-    <p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. Needs Fabricator 2. A new copy starts with Sensors 2, Drive 2, one drone and a copy of what you know. Hull ${costText('copyHull')} · Systems ${costText('copySystems')} · Imprint ${costText('copyImprint')}</p>
-    <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>`;
+    <p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. Needs Fabricator 2. A new copy gets the spec below, one drone and a copy of what you know.</p>
+    <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>
+    ${this.specPicker()}`;
   }
 
   private system(): string {

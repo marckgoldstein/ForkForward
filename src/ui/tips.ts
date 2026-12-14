@@ -30,7 +30,7 @@ const BUILD_WHAT: Record<BuildId, string> = {
   drive2: `Interstellar drive at ${DRIVE.speedC[1]}c. Unlocks travel between stars on the Star map. Trips cost ${DRIVE.fuelPerLy} volatiles per light-year.`,
   drive3: `Doubles interstellar speed to ${DRIVE.speedC[2]}c, halving trip times.`,
   copyHull: 'Stage 1 of 3 of the copy: the hull. Stages must be built in order.',
-  copySystems: 'Stage 2 of 3 of the copy: reactor, drive and sensors for the new ship.',
+  copySystems: 'Stage 2 of 3 of the copy: its components, at the spec you choose below (up to your own levels; each level above 1 adds 25% of that upgrade\'s cost and time).',
   copyImprint: 'Stage 3 of 3: imprint a copy of your mind into the new ship. Finishing this completes POC 1.',
 };
 
@@ -127,6 +127,11 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       break;
     }
     case 'interest': tip = `Copies take nicknames from the original's interests (${a}: ${(INTERESTS[a ?? ''] ?? []).join(', ')}). Pick three.`; break;
+    case 'spec':
+      tip = a === 'parity' ? 'Set every component of the copy to your own level. Costs the most, but the copy starts as capable as you.'
+        : a === 'bare' ? 'Every component at level 1: the cheapest and fastest copy, but it has to upgrade itself (and with Drive 1 it cannot leave the system).'
+        : `${b === '1' ? 'Raise' : 'Lower'} the copy's ${a} level. Each level above 1 adds 25% of that upgrade's normal cost and time to the systems stage. You can't give a copy more than you have.`;
+      break;
     case 'arrived-close': tip = 'Close the summary and take over this copy.'; break;
   }
   if (!tip) return null;

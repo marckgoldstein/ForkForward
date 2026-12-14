@@ -54,8 +54,10 @@ export interface Replicant {
   location: string | null;
   components: Components;
   framejackCharge: number;
-  /** Copy stages finished: 0 none, 1 hull, 2 systems, 3 imprint (POC 1 complete). */
+  /** Copy stages finished: 0 none, 1 hull, 2 systems. */
   copyStage: number;
+  /** Component levels chosen for the copy in progress (set when its systems stage is queued). */
+  copySpec?: Components;
   /** Set while travelling between stars. */
   transit: { fromSystemId: string; toSystemId: string; departAt: number; arriveAt: number } | null;
   /** What the ship carries between stars. */

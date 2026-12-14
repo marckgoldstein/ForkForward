@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { HOUR, YEAR_MS } from './config';
 import { apply } from './commands';
-import { COPY_KIT, INTERESTS, eventOwner, pov, switchPov } from './family';
+import { COPY_BASE, copySpecExtra, INTERESTS, eventOwner, pov, switchPov } from './family';
 import { distanceLy } from './galaxy';
 import { advance } from './sim';
 import { GameState, newGame } from './state';
@@ -28,7 +28,7 @@ describe('POC 3 copies', () => {
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
     expect(child.parentId).toBe('r1');
-    expect(child.components).toEqual({ ...COPY_KIT });
+    expect(child.components).toEqual({ ...COPY_BASE }); // no spec chosen: everything at level 1
     expect(family.interests.flatMap((i) => INTERESTS[i]!)).toContain(child.name);
     expect(child.quirk.length).toBeGreaterThan(0);
     expect(s.drones.filter((d) => d.ownerId === child.id)).toHaveLength(1);
@@ -56,6 +56,7 @@ describe('POC 3 copies', () => {
     const child = s.replicants[1]!;
     const home = s.systems[0]!;
     const to = s.systems.slice(1).sort((a, b) => distanceLy(home, a) - distanceLy(home, b))[0]!;
+    child.components.drive = 2; // as if built with Drive 2
     const left = s.clock.simTimeMs;
     ok(s, { type: 'jump', replicantId: child.id, systemId: to.id });
     advance(s, s.clock.simTimeMs + 3 * HOUR);
@@ -75,6 +76,26 @@ describe('POC 3 copies', () => {
     ok(s, { type: 'survey', replicantId: child.id });
     const ev = advance(s, s.clock.simTimeMs + 3 * HOUR).find((e) => e.type === 'survey.finished')!;
     expect(eventOwner(s, ev)).toBe(child.id);
+  });
+
+  it('builds a copy at a chosen spec up to parity, paying a quarter of each upgrade by component', () => {
+    const s = newGame(26, 0, 'poc3', family);
+    const parent = s.replicants[0]!; // Fabricator 2, Sensors 2, Cargo 2, Drone bay 2, Drive 2
+    const spec = { ...parent.components };
+    const extra = copySpecExtra(spec);
+    // fabricator2 + sensors2 + cargo2 + droneBay2 + drive2, each at 25%
+    expect(extra.cost).toEqual({ metals: Math.round(0.25 * (250 + 100 + 200 + 120 + 300)), volatiles: Math.round(0.25 * (50 + 30 + 40 + 30 + 100)), rare: Math.round(0.25 * (10 + 20)) });
+    expect(extra.timeMs).toBeCloseTo(0.25 * (1.5 + 1 + 1 + 1 + 3) * HOUR);
+    expect(apply(s, { type: 'queueBuild', replicantId: 'r1', buildId: 'copySystems', spec: { ...spec, reactor: 2 } }).ok).toBe(false); // better than the parent
+    const v0 = s.systems[0]!.stockpile.volatiles;
+    ok(s, { type: 'queueBuild', replicantId: 'r1', buildId: 'copyHull' });
+    ok(s, { type: 'queueBuild', replicantId: 'r1', buildId: 'copySystems', spec });
+    expect(v0 - s.systems[0]!.stockpile.volatiles).toBe(150 + extra.cost.volatiles);
+    const job = s.jobs.find((j) => j.payload.kind === 'build' && j.payload.buildId === 'copySystems')!;
+    expect(job.durationMs).toBeCloseTo(2 * HOUR + extra.timeMs);
+    ok(s, { type: 'queueBuild', replicantId: 'r1', buildId: 'copyImprint' });
+    for (let i = 0; i < 40 && s.replicants.length === 1; i++) advance(s, s.clock.simTimeMs + HOUR);
+    expect(s.replicants[1]!.components).toEqual(spec);
   });
 
   it('a copy can build its own copy once it has Fabricator 2', () => {
