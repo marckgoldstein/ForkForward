@@ -2,6 +2,7 @@ import { BUILDS, BuildId, Resource } from '../sim/config';
 import { SimEvent } from '../sim/events';
 import { GameState } from '../sim/state';
 import { defaultName, nameOf } from '../sim/names';
+import { TechId, tech } from '../sim/research';
 
 export const BUILD_NAMES: Record<BuildId, string> = {
   operation: 'Mining operation',
@@ -60,6 +61,13 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'framejack.started': return 'Framejacking engaged.';
     case 'survey.finished': return `Sky survey complete: ${e.observed} star${e.observed === 1 ? '' : 's'} observed${e.changes.length ? `, ${e.changes.length} changed since last look` : ''}.`;
     case 'salvage.finished': return e.found ? `Salvaged the derelict: +${e.metals} metals, +${e.rare} rare.` : 'The derelict was gone before salvage finished.';
+    case 'message.arrived': {
+      const m = state.messages.find((x) => x.id === e.messageId);
+      const from = m ? state.replicants.find((x) => x.id === m.from)?.name : undefined;
+      return m ? `${m.type === 'warning' ? 'Warning' : 'Message'} from ${from ?? '?'}: ${m.subject}` : 'A message arrived.';
+    }
+    case 'research.finished': return `${e.how === 'research' ? 'Research complete' : 'Reconciled'}: ${tech(e.techId as TechId).name}. ${tech(e.techId as TechId).effect}`;
+    case 'research.boost': return `A discovery sped up research on ${tech(e.techId as TechId).name}: half the remaining time.`;
     case 'drone.parked': return `Drone ${e.droneId} finished the ${opBody(state, e.operationId)} operation and found nowhere with room and a reactor. It is parked, waiting for new orders.`;
     case 'store.full': return `The ${opBody(state, e.operationId)} operation's store is full and there is no ship in the system to deliver to. Mining there has stopped.`;
     case 'delivery.sent': return `Drone ${e.droneId} is flying the ${opBody(state, e.operationId)} operation's store to ${state.replicants.find((x) => x.id === e.toId)?.name ?? 'the ship'}.`;

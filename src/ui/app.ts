@@ -1,9 +1,11 @@
-import { AUTO_RATE, BUILDS, BuildId, COMPONENTS, DRIVE, OP_STORE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
+import { AUTO_RATE, UPGRADE_CHAIN, BUILDS, BuildId, COMPONENTS, DRIVE, OP_STORE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
 import { advance, autoCount, autonomyCap, cargoCap, manualCount, operationRate, runningOnAuto, storeTotal, supervised, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
-import { Components, GameState, Replicant, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { Components, GameState, Message, MessageType, Replicant, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { BRANCHES, RECONCILE_TECH_MS, RESEARCH, TECHS, TechDef, TechId, has, prereqMet, prerequisite, tech } from '../sim/research';
+import { frontRadiusLy, unread } from '../sim/messages';
 import { COPY_BASE, INTERESTS, copySpecExtra, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
@@ -17,6 +19,9 @@ const SURVEY_AFTER_MS = 2 * 60_000;
 const SURVEY_QUESTIONS = ['Did you know what to do?', 'Did it feel worth checking in?', 'Was it fun or funny?'];
 const POC2_QUESTION = 'Could you tell which information was out of date?';
 const POC3_QUESTIONS = ['Did you always know which copy you were?', 'Could you tell the copies apart?'];
+const POC4_QUESTIONS = ['Did the message delay add tension (5) rather than frustration (1)?', 'Did the research choices feel meaningful?', 'Did the animations help you see what was happening?'];
+const TYPE_LABEL: Record<MessageType, string> = { report: 'Report', request: 'Request', research: 'Research', warning: 'Warning', chatter: 'Chatter' };
+interface Compose { to: string; kind: 'note' | 'come' | 'research' | 'sendTech' | 'share'; systemId?: string; techId?: TechId; techs: TechId[]; note: string }
 type LogFilter = 'all' | 'log' | 'events' | 'family';
 
 const SAVE_KEY = 'forkforward.save';
@@ -26,9 +31,9 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null; inboxTab: 'in' | 'out'; inboxFilter: MessageType | 'all'; openMsg: string | null; compose: Compose | null; cheat: boolean; wipe: { color: string; at: number } | null }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null });
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null, inboxTab: 'in', inboxFilter: 'all', openMsg: null, compose: null, cheat: false, wipe: null });
 
 /** How long a confirmation popup stays up (real ms). */
 const TOAST_MS = 8_000;
@@ -39,6 +44,11 @@ export class App {
   private sessionStart = 0;
   private tipEl: HTMLDivElement = document.createElement('div');
   private mouse: { x: number; y: number } | null = null;
+  /** POC 4 animation bookkeeping: what has been shown, where ships were, last stockpile, last screen. */
+  private seen = new Set<string>();
+  private lastLoc = new Map<string, { x: number; y: number }>();
+  private lastStock: Record<string, number> = {};
+  private lastScreen: Screen | null = null;
 
   constructor(private root: HTMLElement, private now: () => number = Date.now) {
     const loaded = this.load();
@@ -68,8 +78,25 @@ export class App {
     setInterval(() => {
       this.step();
       // Don't redraw under the player's cursor while they type in the survey.
-      if (!(document.activeElement instanceof HTMLTextAreaElement)) this.render();
+      const a = document.activeElement;
+      if (document.hidden) return; // nothing to animate in a hidden tab
+      if (!(a instanceof HTMLTextAreaElement || a instanceof HTMLInputElement || a instanceof HTMLSelectElement)) this.render();
     }, 1000);
+    document.addEventListener('keydown', (e) => {
+      const t = e.target as HTMLElement;
+      if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return;
+      if (e.key === 't' || e.key === 'T') this.toggleAnim();
+    });
+    root.addEventListener('input', (e) => {
+      const t = e.target as HTMLInputElement;
+      if (this.ui.compose && t.id === 'c-note') this.ui.compose.note = t.value;
+    });
+    root.addEventListener('change', (e) => {
+      const t = e.target as HTMLSelectElement;
+      if (!this.ui.compose) return;
+      if (t.id === 'c-star') this.ui.compose.systemId = t.value;
+      if (t.id === 'c-tech') this.ui.compose.techId = t.value as TechId;
+    });
     setInterval(() => this.save(), 30_000);
     addEventListener('pagehide', () => this.save());
     this.save();
@@ -127,7 +154,7 @@ export class App {
     record(this.state, 'command', { ...cmd, ok: res.ok, error: res.ok ? undefined : res.error }, this.now());
     this.afterEvents(advance(this.state, this.state.clock.simTimeMs)); // let queued jobs start right away
     this.toast(res.ok ? this.confirmText(cmd) : `Couldn't do that: ${res.error}.`, res.ok);
-    if (cmd.type === 'rename' && this.ui.toast) this.ui.toast.instant = true; // nothing to monitor
+    if (['rename', 'setStock', 'setReportLevel', 'sendMessage', 'markRead'].includes(cmd.type) && this.ui.toast) this.ui.toast.instant = true; // nothing to monitor
     this.save();
     this.render();
   }
@@ -148,6 +175,61 @@ export class App {
         record(this.state, 'screen', { screen: a }, this.now());
         break;
       case 'toast-close': this.ui.toast = null; break;
+      case 'anim-toggle': this.toggleAnim(); return;
+      case 'inbox-tab': this.ui.inboxTab = a as 'in' | 'out'; break;
+      case 'inbox-filter': this.ui.inboxFilter = a as MessageType | 'all'; break;
+      case 'open-msg': {
+        this.ui.openMsg = this.ui.openMsg === a ? null : a!;
+        const m = this.state.messages.find((x) => x.id === a);
+        if (m && !m.read) {
+          apply(this.state, { type: 'markRead', messageIds: [m.id] });
+          record(this.state, 'message.read', { type: m.type, ageMs: this.state.clock.simTimeMs - m.sentAt }, this.now());
+          if (this.state.goals && (m.type === 'warning' || m.type === 'request')) this.state.goals.actedOnMessage = true;
+          this.save();
+        }
+        break;
+      }
+      case 'goto-star':
+        if (this.state.goals) this.state.goals.actedOnMessage = true;
+        this.ui.screen = 'map'; this.ui.selectedStar = a!; break;
+      case 'research':
+        if (this.state.goals && this.ui.screen === 'inbox') this.state.goals.actedOnMessage = true;
+        return this.run({ type: 'research', replicantId: this.state.pov, techId: a as TechId });
+      case 'reconcileTech': return this.run({ type: 'reconcileTech', replicantId: this.state.pov, techId: a as TechId });
+      case 'reply-tech':
+        if (this.state.goals) this.state.goals.actedOnMessage = true;
+        return this.run({ type: 'sendMessage', replicantId: this.state.pov, to: a!, kind: 'share', techs: [b as TechId] });
+      case 'compose': this.ui.compose = { to: a!, kind: 'note', techs: [], note: '' }; this.ui.screen = 'family'; break;
+      case 'compose-kind': if (this.ui.compose) { this.ui.compose.kind = a as Compose['kind']; this.ui.compose.techs = this.ui.compose.kind === 'share' ? [...pov(this.state).techs] : []; } break;
+      case 'compose-tech': if (this.ui.compose) { const t = a as TechId; const l = this.ui.compose.techs; const i = l.indexOf(t); if (i >= 0) l.splice(i, 1); else l.push(t); } break;
+      case 'compose-cancel': this.ui.compose = null; break;
+      case 'compose-send': {
+        const c = this.ui.compose;
+        if (!c) break;
+        const val = (id: string) => (this.root.querySelector(`#${id}`) as HTMLInputElement | HTMLSelectElement | null)?.value;
+        const cmd: Command = { type: 'sendMessage', replicantId: this.state.pov, to: c.to, kind: c.kind, systemId: c.kind === 'come' ? val('c-star') : undefined, techId: c.kind === 'research' || c.kind === 'sendTech' ? (val('c-tech') as TechId) : undefined, techs: c.kind === 'share' ? c.techs : undefined, note: val('c-note') || c.note || undefined };
+        const res = apply(this.state, cmd);
+        if (res.ok) { this.ui.compose = null; record(this.state, 'message.sent', { kind: c.kind }, this.now()); this.toast('Message sent at light speed. Track it in the Outbox.', true); this.ui.toast!.instant = true; this.save(); }
+        else this.toast(`Couldn't send: ${res.error}.`, false);
+        break;
+      }
+      case 'report-level': {
+        const order = ['important', 'all', 'off'] as const;
+        const r = pov(this.state);
+        const next = order[(order.indexOf(r.reportLevel) + 1) % order.length]!;
+        apply(this.state, { type: 'setReportLevel', replicantId: r.id, level: next });
+        break;
+      }
+      case 'cheat-open': this.ui.cheat = true; break;
+      case 'cheat-close': this.ui.cheat = false; break;
+      case 'cheat-quick': { const i = this.root.querySelector(`#cheat-${a}`) as HTMLInputElement | null; if (i) i.value = b!; return; }
+      case 'cheat-apply': {
+        const v = (k: string) => Number((this.root.querySelector(`#cheat-${k}`) as HTMLInputElement | null)?.value ?? 0);
+        const amounts = { metals: v('metals'), volatiles: v('volatiles'), rare: v('rare') };
+        record(this.state, 'admin.setStock', amounts, this.now());
+        this.ui.cheat = false;
+        return this.run({ type: 'setStock', replicantId: this.state.pov, amounts });
+      }
       case 'filter': this.ui.logFilter = a as LogFilter; break;
       case 'skip': {
         // Testing tool: jump the whole simulation forward to when this job ends.
@@ -175,7 +257,7 @@ export class App {
       }
       case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b === 'none' ? null : (b as 'keepMining' | 'moveWhenDepleted') });
       case 'setting': {
-        const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn';
+        const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn' | 'instantMessages';
         this.state.settings[key] = !this.state.settings[key];
         record(this.state, 'setting', { [key]: this.state.settings[key] }, this.now());
         this.save();
@@ -205,10 +287,10 @@ export class App {
       case 'salvage': return this.run({ type: 'salvage', replicantId: this.state.pov });
       case 'jump': return this.run({ type: 'jump', replicantId: this.state.pov, systemId: a! });
       case 'start': {
-        if (a === 'poc3') {
+        if (a === 'poc3' || a === 'poc4') {
           const name = (this.root.querySelector('#orig-name') as HTMLInputElement | null)?.value.trim() || 'Replicant-1';
           if (this.ui.interests.length !== 3) { this.toast('Pick three interests first.', false); break; }
-          this.startNew('poc3', { originalName: name.slice(0, 24), interests: [...this.ui.interests] });
+          this.startNew(a as StartKind, { originalName: name.slice(0, 24), interests: [...this.ui.interests] });
         } else this.startNew(a as StartKind);
         break;
       }
@@ -227,6 +309,7 @@ export class App {
         const since = switchPov(this.state, a!);
         record(this.state, 'pov.switch', { from, to: a, source: b || 'roster' }, this.now());
         this.ui.arrived = { rid: a!, since };
+        this.ui.wipe = { color: pov(this.state).color, at: this.now() };
         this.ui.screen = 'bridge';
         this.ui.selectedBody = pov(this.state).location;
         this.ui.selectedStar = null;
@@ -350,6 +433,12 @@ export class App {
       case 'assignDrone': return cmd.operationId === null ? `Drone ${cmd.droneId} unassigned. It will ride along on the next interstellar trip.` : `Drone ${cmd.droneId} flying to ${bodyName(s, s.operations.find((o) => o.id === cmd.operationId)?.bodyId)}.`;
       case 'rename': return cmd.name.trim() ? `Renamed to "${cmd.name.trim().slice(0, 32)}". Other copies keep the old name until you Reconcile with them.` : 'Name cleared. Back to the catalog designation.';
       case 'reconcile': return `Reconcile with ${s.replicants.find((x) => x.id === cmd.withId)?.name} ${timing('reconcile')}.`;
+      case 'research': return `Researching ${tech(cmd.techId).name}: ${timing('research')}.`;
+      case 'reconcileTech': return `Reconciling ${tech(cmd.techId).name}: ${timing('reconcileTech')}.`;
+      case 'sendMessage': return 'Message sent at light speed. Track it in the Outbox.';
+      case 'setReportLevel': return `Report level set to ${cmd.level}.`;
+      case 'markRead': return 'Marked read.';
+      case 'setStock': return 'Resources set (admin cheat sheet).';
       case 'setDirective': return cmd.directive === null ? `Drone ${cmd.droneId} is now hand-steered: it mines only while a ship orbits its body.` : `Drone ${cmd.droneId} is on a directive: it works on its own and will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
     }
   }
@@ -362,6 +451,13 @@ export class App {
   }
 
   private pendingName = '';
+
+  private toggleAnim(): void {
+    this.state.settings.animations = !this.anim();
+    record(this.state, 'settings.animations', { on: this.state.settings.animations }, this.now());
+    this.save();
+    this.render();
+  }
 
   private startNew(start: StartKind, family?: { originalName: string; interests: string[] }): void {
     localStorage.removeItem(SAVE_KEY);
@@ -392,16 +488,285 @@ export class App {
 
   render(): void {
     const s = this.state;
-    const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), family: () => this.familyView(), log: () => this.log() };
-    if (this.ui.chooseStart) { this.root.innerHTML = this.startChooser(); this.updateTip(); return; }
+    const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), family: () => this.familyView(), inbox: () => this.inbox(), research: () => this.research(), log: () => this.log() };
+    document.body.classList.toggle('text-only', !this.anim());
+    if (this.ui.chooseStart) { this.root.innerHTML = this.corner() + `<div class="${this.fresh('start') ? 'enter' : ''}">${this.startChooser()}</div>`; this.updateTip(); return; }
+    const switched = this.lastScreen !== this.ui.screen;
+    this.lastScreen = this.ui.screen;
+    const wipe = this.ui.wipe && this.anim() && this.now() - this.ui.wipe.at < 400 ? `<div class="wipe" style="--c:${this.ui.wipe.color}"></div>` : '';
     this.root.innerHTML =
+      this.corner() +
       this.topBar() +
       (this.ui.flash ? `<div class="flash">${esc(this.ui.flash)}</div>` : '') +
       this.toastView() +
-      `<main>${screens[this.ui.screen]()}</main>` +
-      (this.ui.digest ? this.digestView(this.ui.digest) : this.ui.arrived ? this.arrivedView() : '');
+      `<main class="${switched && this.anim() ? 'screen-enter' : ''}">${screens[this.ui.screen]()}</main>` +
+      (this.ui.digest ? this.digestView(this.ui.digest) : this.ui.arrived ? this.arrivedView() : '') +
+      this.cheatView() + wipe;
     this.updateTip();
     void s;
+  }
+
+  // ---------- POC 4: animation helpers ----------
+
+  /** Animations on, unless the player switched to text only (or the OS asks for reduced motion). */
+  private anim(): boolean {
+    const set = this.state.settings.animations;
+    if (set !== undefined) return set;
+    return !(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  /** ' enter' the first time a key is rendered, so new things animate in once and not on every redraw. */
+  private fresh(key: string): string {
+    if (this.seen.has(key)) return '';
+    this.seen.add(key);
+    return this.anim() ? ' enter' : '';
+  }
+
+  /** Keeps an endless animation's phase steady across the 1-second redraws. */
+  private phase(periodMs: number): string {
+    return `animation-delay:-${this.now() % periodMs}ms`;
+  }
+
+  /** Did an event like this happen in the last few seconds (sim time runs at about real time)? */
+  private recent(pred: (e: SimEvent) => boolean, ms = 4000): boolean {
+    const now = this.state.clock.simTimeMs;
+    for (let i = this.state.history.length - 1; i >= 0; i--) {
+      const e = this.state.history[i]!;
+      if (e.time < now - ms) break;
+      if (pred(e)) return true;
+    }
+    return false;
+  }
+
+  /** A progress bar: fills smoothly toward 100% over the remaining time, or [#####-----] in text only. */
+  private bar(pct: number, remainingMs?: number): string {
+    const p = Math.max(0, Math.min(100, pct));
+    if (!this.anim()) {
+      const n = Math.round(p / 10);
+      return `<span class="ascii">[${'#'.repeat(n)}${'-'.repeat(10 - n)}] ${Math.round(p)}%</span>`;
+    }
+    const moving = remainingMs !== undefined && remainingMs > 0 && remainingMs < 400 * 3_600_000;
+    const style = moving ? `width:${p}%;--from:${p}%;animation-duration:${Math.round(remainingMs)}ms` : `width:${p}%`;
+    return `<div class="bar"><div class="${moving ? 'fill' : ''}" style="${style}"></div></div>`;
+  }
+
+  private corner(): string {
+    const on = this.anim();
+    return `<button class="corner" data-act="anim-toggle">${on ? 'Animations: on' : 'Text only'}</button>`;
+  }
+
+  // ---------- POC 4: inbox ----------
+
+  private inbox(): string {
+    const s = this.state;
+    const r = pov(s);
+    const now = s.clock.simTimeMs;
+    const tab = this.ui.inboxTab;
+    const f = this.ui.inboxFilter;
+    const name = (id: string) => {
+      const x = s.replicants.find((y) => y.id === id);
+      return x ? `<span style="color:${x.color}">● ${esc(x.name)}</span>` : '?';
+    };
+    const tabs = `${this.btn(`Inbox (${unread(s, r.id).length} unread)`, 'inbox-tab', 'in')} ${this.btn('Outbox', 'inbox-tab', 'out')}`.replace(`data-arg="${tab}"`, `data-arg="${tab}" class="tab on"`);
+    const filters = (['all', 'report', 'request', 'research', 'warning', 'chatter'] as const)
+      .map((t) => `<button class="tab${f === t ? ' on' : ''}" data-act="inbox-filter" data-arg="${t}">${t === 'all' ? 'All' : TYPE_LABEL[t]}</button>`).join('');
+    if (tab === 'out') {
+      const out = s.messages.filter((m) => m.from === r.id).sort((a, b) => b.sentAt - a.sentAt).slice(0, 60);
+      const rows = out.map((m) => {
+        const done = m.deliveredAt !== undefined;
+        const pct = done ? 100 : (100 * (now - m.sentAt)) / Math.max(1, m.arriveAt - m.sentAt);
+        const status = done ? `<span class="quiet">arrived ${formatGameDate(m.deliveredAt!)}</span>` : `${this.bar(pct, m.arriveAt - now)} <span class="quiet">arrives in ${this.remaining(m.arriveAt)}</span>`;
+        return `<tr><td><span class="tag t-${m.type}">${TYPE_LABEL[m.type]}</span></td><td>${name(m.to)}</td><td>${esc(m.subject)}</td><td class="quiet">${formatGameDate(m.sentAt)}</td><td>${status}</td></tr>`;
+      }).join('');
+      return `<h2>Messages</h2><p>${tabs}</p><p class="quiet">Messages travel at light speed: one light-year per game year, about 52 real minutes per light-year. They chase a recipient who moves.</p>
+        ${rows ? `<table><tr><th>Type</th><th>To</th><th>Subject</th><th>Sent</th><th>Status</th></tr>${rows}</table>` : '<p class="quiet">Nothing sent yet. Send a message from the Family screen.</p>'}`;
+    }
+    const msgs = s.messages.filter((m) => m.to === r.id && m.deliveredAt !== undefined && (f === 'all' || m.type === f)).sort((a, b) => b.deliveredAt! - a.deliveredAt!).slice(0, 80);
+    const rows = msgs.map((m) => {
+      const open = this.ui.openMsg === m.id;
+      const yrs = (now - m.sentAt) / YEAR_MS;
+      const age = yrs < 0.1 ? 'just now' : `${yrs.toFixed(1)} years old`;
+      const row = `<tr class="msg${m.read ? '' : ' unread'}${this.fresh(`msg-${m.id}`)}" data-act="open-msg" data-arg="${m.id}"><td><span class="tag t-${m.type}">${TYPE_LABEL[m.type]}</span></td><td>${name(m.from)}</td><td>${esc(m.subject)}</td><td class="quiet">${formatGameDate(m.sentAt)}</td><td class="quiet">received ${formatGameDate(m.deliveredAt!)} (${esc(age)})</td></tr>`;
+      if (!open) return row;
+      return `${row}<tr class="msgbody${this.fresh(`open-${m.id}`)}"><td></td><td colspan="4"><p>${esc(m.text)}</p><p>${this.messageActions(m)}</p></td></tr>`;
+    }).join('');
+    return `<h2>Messages</h2><p>${tabs}</p><p>${filters}</p>
+      ${rows ? `<table><tr><th>Type</th><th>From</th><th>Subject</th><th>Sent</th><th>Received</th></tr>${rows}</table>` : '<p class="quiet">No messages yet. Light is slow.</p>'}`;
+  }
+
+  private messageActions(m: Message): string {
+    const s = this.state;
+    const r = pov(s);
+    const acts: string[] = [];
+    const q = m.request;
+    if (q?.kind === 'come' && q.systemId) acts.push(this.btn(`Plan a trip to ${systemName(s, q.systemId)}`, 'goto-star', q.systemId));
+    if (q?.kind === 'research' && q.techId) acts.push(this.btn(has(r, q.techId) ? `Already know ${tech(q.techId).name}` : `Research ${tech(q.techId).name}`, 'research', q.techId, has(r, q.techId)));
+    if (q?.kind === 'sendTech' && q.techId) acts.push(this.btn(has(r, q.techId) ? `Send ${tech(q.techId).name}` : `You don't know ${tech(q.techId).name} yet`, 'reply-tech', `${m.from}|${q.techId}`, !has(r, q.techId)));
+    if (m.type === 'warning' && m.systemId) acts.push(this.btn('See it on the star map', 'goto-star', m.systemId));
+    if (m.type === 'research') acts.push(this.btn('Open Research to Reconcile', 'screen', 'research'));
+    acts.push(this.btn(`Reply to ${s.replicants.find((x) => x.id === m.from)?.name ?? 'sender'}`, 'compose', m.from));
+    return acts.join(' ');
+  }
+
+  // ---------- POC 4: research ----------
+
+  private research(): string {
+    const s = this.state;
+    const r = pov(s);
+    const now = s.clock.simTimeMs;
+    const job = s.jobs.find((j) => j.ownerId === r.id && j.payload.kind === 'research');
+    const busy = !!job;
+    const cell = (t: TechDef) => {
+      const known = has(r, t.id);
+      const shared = r.shared.includes(t.id);
+      const mine = s.jobs.find((j) => j.ownerId === r.id && (j.payload.kind === 'research' || j.payload.kind === 'reconcileTech') && (j.payload as { techId: string }).techId === t.id);
+      const ready = prereqMet(r, t.id);
+      const prereq = prerequisite(t.id);
+      let state: string;
+      if (known) state = `<span class="ok${this.recent((e) => e.type === 'research.finished' && e.replicantId === r.id && e.techId === t.id) && this.anim() ? ' unlock' : ''}">✓ known</span>`;
+      else if (mine) {
+        const pct = mine.status === 'running' ? (100 * (now - mine.startsAt)) / Math.max(1, mine.endsAt - mine.startsAt) : 0;
+        state = `${mine.payload.kind === 'research' ? 'Researching' : 'Reconciling'} ${mine.status === 'running' ? `(${this.remaining(mine.endsAt)})` : '(queued)'}${this.bar(pct, mine.status === 'running' ? mine.endsAt - now : undefined)}`;
+      } else if (shared) state = `<span class="shared${this.anim() ? ' glow' : ''}" style="${this.phase(2400)}">Shared</span> ${this.btn(ready ? `Reconcile (${formatDuration(RECONCILE_TECH_MS)})` : `Reconcile: needs ${tech(prereq!).name}`, 'reconcileTech', t.id, !ready)}`;
+      else if (!ready) state = `<span class="quiet">needs ${esc(tech(prereq!).name)}</span>`;
+      else state = this.btn(busy ? 'Research: one at a time' : `Research (${formatDuration(RESEARCH.timeMs[t.tier - 1]!)}, ${RESEARCH.rare[t.tier - 1]}R)`, 'research', t.id, busy);
+      const others = s.replicants.filter((o) => o.id !== r.id && r.memory[o.id]?.techs?.includes(t.id)).map((o) => `<span style="color:${o.color}">${esc(o.name)}</span> <span class="quiet">(${esc(formatAge(r.memory[o.id]!.asOf, now).replace('as of ', ''))})</span>`);
+      return `<td class="tech${known ? ' known' : ''}"><b>${esc(t.name)}</b><br><span class="quiet">${esc(t.effect)}</span><br>${state}${others.length ? `<br><span class="quiet">Known by:</span> ${others.join(', ')}` : ''}</td>`;
+    };
+    const rows = [1, 2, 3].map((tier) => `<tr><td class="quiet">Tier ${tier}</td>${BRANCHES.map((b) => cell(TECHS.find((t) => t.branch === b.id && t.tier === tier)!)).join('')}</tr>`).join('');
+    const waiting = r.shared.filter((t) => !has(r, t));
+    return `<h2>Research</h2>
+      <p class="quiet">Research is per copy: what ${esc(r.name)} learns, only ${esc(r.name)} knows, until it shares it by message or a Reconcile in the same system. Shared techs need a short Reconcile, in branch order. Salvaging a derelict or deep-scanning a dwarf planet halves the time left on the current research.</p>
+      ${waiting.length ? `<p class="goal">${waiting.length} shared tech${waiting.length === 1 ? '' : 's'} waiting for a Reconcile.</p>` : ''}
+      <table class="research"><tr><th></th>${BRANCHES.map((b) => `<th>${esc(b.name)}</th>`).join('')}</tr>${rows}</table>
+      <p class="quiet">"Known by" is what other copies' reports said, with their age.</p>`;
+  }
+
+  // ---------- POC 4: compose (on the Family screen) ----------
+
+  private composeView(): string {
+    const c = this.ui.compose;
+    if (!c) return '';
+    const s = this.state;
+    const r = pov(s);
+    const to = s.replicants.find((x) => x.id === c.to);
+    if (!to) return '';
+    const kinds: [Compose['kind'], string][] = [['note', 'Note'], ['come', 'Come to a star'], ['research', 'Research a tech'], ['sendTech', 'Send me a tech'], ['share', 'Share research']];
+    const kindBtns = kinds.map(([k, label]) => `<button class="${c.kind === k ? 'on' : ''}" data-act="compose-kind" data-arg="${k}">${label}</button>`).join('');
+    const known = s.systems.filter((x) => knowledgeOf(s, r, x.id));
+    let field = '';
+    if (c.kind === 'come') field = `<p>Star: <select id="c-star">${known.map((x) => `<option value="${x.id}"${c.systemId === x.id ? ' selected' : ''}>${esc(systemName(s, x.id))}</option>`).join('')}</select></p>`;
+    if (c.kind === 'research' || c.kind === 'sendTech') field = `<p>Tech: <select id="c-tech">${TECHS.map((t) => `<option value="${t.id}"${c.techId === t.id ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select></p>`;
+    if (c.kind === 'share') field = r.techs.length ? `<p>Techs to send: ${r.techs.map((t) => `<button class="${c.techs.includes(t) ? 'on' : ''}" data-act="compose-tech" data-arg="${t}">${esc(tech(t).name)}</button>`).join(' ')}</p>` : '<p class="quiet">You don\'t know any techs yet. Research one first.</p>';
+    const mem = r.memory[to.id];
+    const at = !to.id ? null : mem ? s.systems.find((x) => x.id === mem.systemId) : null;
+    const from = shipPosition(s, r);
+    const ly = at ? distanceLy(from, at) : null;
+    const eta = ly === null ? 'unknown (you have never heard where they are)' : ly < 0.01 ? 'moments (same system)' : `about ${formatDuration(ly * YEAR_MS)} real time (${ly.toFixed(1)} ly to where you last heard they were)`;
+    return `<div class="compose${this.fresh(`compose-${c.to}`)}"><h3>Message to <span style="color:${to.color}">${esc(to.name)}</span></h3>
+      <p>${kindBtns}</p>${field}
+      <p>Note: <input id="c-note" maxlength="140" size="60" value="${esc(c.note)}" placeholder="optional"/></p>
+      <p class="quiet">Light delay: ${esc(eta)}.</p>
+      <p>${this.btn('Send', 'compose-send')} ${this.btn('Cancel', 'compose-cancel')}</p></div>`;
+  }
+
+  // ---------- POC 4: admin resource cheat sheet ----------
+
+  private cheatView(): string {
+    if (!this.ui.cheat) return '';
+    const s = this.state;
+    const r = pov(s);
+    const st = r.transit ? r.hold : this.here().stockpile;
+    const cap = r.transit ? cargoCap(r) : systemCap(s, this.here());
+    const rows = (['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `<tr><td>${k}</td><td class="num">${Math.floor(st[k])}</td><td class="num quiet">${cap}</td>
+      <td><input id="cheat-${k}" type="number" min="0" max="${cap}" value="${Math.floor(st[k])}" size="7"/></td>
+      <td>${this.btn('0', 'cheat-quick', `${k}|0`)} ${this.btn('Half', 'cheat-quick', `${k}|${Math.floor(cap / 2)}`)} ${this.btn('Full', 'cheat-quick', `${k}|${cap}`)}</td></tr>`).join('');
+    return `<div class="overlay"><div class="digest cheat">
+      <h2>Resource cheat sheet <span class="quiet">(admin, testing only)</span></h2>
+      <p class="quiet">Sets ${r.transit ? `${esc(r.name)}'s hold (between stars)` : `the stockpile at ${esc(systemName(s, r.systemId))}`}. Amounts above the cap (${cap}) are lowered to it. Using this marks the save as "cheats used". It goes away in the full game.</p>
+      <table><tr><th>Resource</th><th class="num">Now</th><th class="num">Cap</th><th>Set to</th><th>Quick</th></tr>${rows}</table>
+      <p>${this.btn('Apply', 'cheat-apply')} ${this.btn('Close', 'cheat-close')}</p></div></div>`;
+  }
+
+  // ---------- POC 4: system orbit diagram ----------
+
+  private systemDiagram(sys: StarSystem): string {
+    if (!this.anim()) return '';
+    const s = this.state;
+    const r = pov(s);
+    const now = s.clock.simTimeMs;
+    const W = 760, H = 190, sx = 34, sy = 95;
+    const band: Record<string, number> = { near: 150, mid: 320, far: 480, veryFar: 660 };
+    const used: Record<string, number> = {};
+    const pos = new Map<string, { x: number; y: number }>();
+    for (const b of sys.bodies) {
+      const n = (used[b.distance] = (used[b.distance] ?? 0) + 1) - 1;
+      const x = band[b.distance]! + n * 62;
+      const radius = x - sx;
+      // Alternate above and below the line, keeping each body on its own orbit circle.
+      const lift = (n % 2 === 0 ? -1 : 1) * Math.min(55, 18 + radius * 0.06);
+      pos.set(b.id, { x: sx + Math.sqrt(Math.max(0, radius * radius - lift * lift)), y: sy + lift });
+    }
+    const orbits = [...new Set(sys.bodies.map((b) => Math.round(Math.hypot(pos.get(b.id)!.x - sx, pos.get(b.id)!.y - sy))))]
+      .map((rad) => `<circle cx="${sx}" cy="${sy}" r="${rad}" class="orbit"/>`).join('');
+    const size: Record<string, number> = { rocky: 7, belt: 3, gas: 14, icy: 6, dwarf: 4 };
+    const bodies = sys.bodies.map((b) => {
+      const p = pos.get(b.id)!;
+      const op = s.operations.find((o) => o.bodyId === b.id);
+      const empty = b.deposits.metals + b.deposits.volatiles + b.deposits.rare <= 0;
+      const sel = this.ui.selectedBody === b.id;
+      const watched = op ? supervised(s, op) : false;
+      const ring = op ? `<circle cx="${p.x}" cy="${p.y}" r="${size[b.type]! + 6}" class="${watched ? 'ring-sup' : 'ring-auto'}" style="${watched ? '' : this.phase(6000)}"/>` : '';
+      const fill = op && !watched ? Math.min(1, storeTotal(op) / OP_STORE) : 0;
+      const gauge = op && !watched ? `<rect x="${p.x - 12}" y="${p.y + size[b.type]! + 10}" width="24" height="3" class="gauge-bg"/><rect x="${p.x - 12}" y="${p.y + size[b.type]! + 10}" width="${(24 * fill).toFixed(1)}" height="3" class="gauge${fill >= 1 ? ' full' : ''}"/>` : '';
+      const shape = b.type === 'belt'
+        ? `<g class="belt">${[0, 1, 2, 3, 4, 5, 6].map((i) => `<circle cx="${p.x - 15 + i * 5}" cy="${p.y + (i % 2 ? 2 : -2)}" r="1.6"/>`).join('')}</g>`
+        : `<circle cx="${p.x}" cy="${p.y}" r="${size[b.type]}" class="body b-${b.type}"/>`;
+      const drones = op ? s.drones.filter((d) => d.operationId === op.id && (d.state === 'mining' || d.state === 'awaiting' || d.state === 'unpowered')).map((d, i) => {
+        const a = (now / 4000 + i / 3) * Math.PI * 2;
+        const rr = size[b.type]! + 3;
+        return `<circle cx="${(p.x + rr * Math.cos(a)).toFixed(1)}" cy="${(p.y + rr * Math.sin(a)).toFixed(1)}" r="1.6" class="drone${d.state === 'mining' ? '' : ' idle'}"/>`;
+      }).join('') : '';
+      return `<g data-act="select" data-arg="${b.id}" class="${empty ? 'depleted' : ''}${sel ? ' sel' : ''}">${ring}${shape}${gauge}${drones}
+        <text x="${p.x}" y="${p.y - size[b.type]! - 9}" class="lbl">${esc(bodyName(s, b.id))}</text><circle cx="${p.x}" cy="${p.y}" r="20" fill="transparent"/></g>`;
+    }).join('');
+    // Flying drones (to an operation, or delivering a store to a ship) as dots along their line.
+    const flights = s.jobs.filter((j) => j.status === 'running' && (j.payload.kind === 'droneTravel' || j.payload.kind === 'deliver')).map((j) => {
+      const p = j.payload as { kind: string; operationId: string; leg?: string };
+      const op = s.operations.find((o) => o.id === p.operationId);
+      if (!op || op.systemId !== sys.id) return '';
+      const opPos = pos.get(op.bodyId)!;
+      const ship = s.replicants.find((x) => !x.transit && x.systemId === sys.id && x.location);
+      const shipPos = ship ? pos.get(ship.location!) ?? { x: sx, y: sy } : { x: sx, y: sy };
+      const [a, b] = p.kind === 'deliver' && p.leg === 'out' ? [opPos, shipPos] : [shipPos, opPos];
+      const f = (now - j.startsAt) / Math.max(1, j.endsAt - j.startsAt);
+      const x = a.x + (b.x - a.x) * f, y = a.y + (b.y - a.y) * f;
+      const x2 = a.x + (b.x - a.x) * Math.min(1, f + 1000 / Math.max(1, j.endsAt - j.startsAt)), y2 = a.y + (b.y - a.y) * Math.min(1, f + 1000 / Math.max(1, j.endsAt - j.startsAt));
+      return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="route"/><circle r="2.2" class="drone fly${p.kind === 'deliver' ? ' cargo' : ''}" style="--x0:${x.toFixed(1)}px;--y0:${y.toFixed(1)}px;--x1:${x2.toFixed(1)}px;--y1:${y2.toFixed(1)}px"/>`;
+    }).join('');
+    // Ships: parked at a body, or gliding between bodies.
+    const ships = s.replicants.filter((x) => !x.transit && x.systemId === sys.id).map((x) => {
+      const travel = s.jobs.find((j) => j.ownerId === x.id && j.status === 'running' && j.payload.kind === 'travel');
+      let px: number, py: number, qx: number, qy: number;
+      if (travel && travel.payload.kind === 'travel') {
+        const from = this.lastLoc.get(x.id) ?? { x: sx, y: sy };
+        const to = pos.get(travel.payload.toBodyId)!;
+        const f = (now - travel.startsAt) / Math.max(1, travel.endsAt - travel.startsAt);
+        const g = Math.min(1, f + 1000 / Math.max(1, travel.endsAt - travel.startsAt));
+        px = from.x + (to.x - from.x) * f; py = from.y + (to.y - from.y) * f;
+        qx = from.x + (to.x - from.x) * g; qy = from.y + (to.y - from.y) * g;
+      } else {
+        const p = pos.get(x.location ?? '') ?? { x: sx, y: sy };
+        this.lastLoc.set(x.id, p);
+        px = qx = p.x; py = qy = p.y;
+      }
+      const off = x.id === r.id ? -26 : -34;
+      return `<g class="ship fly" style="--x0:${px.toFixed(1)}px;--y0:${(py + off).toFixed(1)}px;--x1:${qx.toFixed(1)}px;--y1:${(qy + off).toFixed(1)}px"><polygon points="0,-6 -5,4 5,4" fill="none" stroke="${x.color}" stroke-width="1.6"/></g>`;
+    }).join('');
+    const der = presentDerelict(s, sys.id) ? `<g class="blink" style="${this.phase(1600)}"><rect x="${sx + 30}" y="${sy - 70}" width="7" height="7" transform="rotate(45 ${sx + 33.5} ${sy - 66.5})" class="derelict"/></g>` : '';
+    return `<svg class="sysmap" viewBox="0 0 ${W} ${H}" role="img" aria-label="System diagram">
+      ${orbits}<circle cx="${sx}" cy="${sy}" r="16" class="star"/><circle cx="${sx}" cy="${sy}" r="24" class="corona" style="${this.phase(5000)}"/>
+      ${der}${bodies}${flights}${ships}</svg>`;
   }
 
   private topBar(): string {
@@ -415,24 +780,27 @@ export class App {
       : r.location ? `orbiting ${bodyName(s, r.location)}${r.systemId !== 's1' ? `, ${systemName(s, r.systemId)}` : ''}` : `in transit${travel ? ` (${this.remaining(travel.endsAt)})` : ''}`;
     const res = (k: Resource, label: string) => {
       const v = Math.floor(st[k]);
-      return `<span class="${v >= cap ? 'full' : ''}">${label} ${v}/${cap}</span>`;
+      const key = `${r.id}-${r.transit ? 'hold' : r.systemId}-${k}`;
+      const gain = this.anim() && this.lastStock[key] !== undefined && v - this.lastStock[key]! >= 5 ? ' gain' : '';
+      this.lastStock[key] = v;
+      return `<span class="${v >= cap ? 'full' : ''}${gain}">${label} ${v}/${cap}</span>`;
     };
     const fjCap = COMPONENTS.computer.framejackCap.at(r.components.computer - 1) ?? 0;
     const fj = !s.settings.framejackingOn ? '' : s.framejack
       ? ` · <span class="fj">FRAMEJACKING 3x (${formatDuration(s.framejack.endReal - this.now())} left)</span>`
       : ` · Framejack ${Math.floor(r.framejackCharge)}/${fjCap} ${this.btn('Engage', 'framejack', '', r.framejackCharge < 1)}`;
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
-    return `<header>
+    return `<header class="${s.framejack && this.anim() ? 'fjon' : ''}" style="${s.framejack ? this.phase(2000) : ''}">
       <div><b style="color:${r.color}">● ${esc(r.name.toUpperCase())}</b>${s.replicants.length > 1 ? ` <span class="quiet">(copy ${s.replicants.indexOf(r) + 1} of ${s.replicants.length})</span>` : ''} · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
-      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>${runningOnAuto(s, r.systemId).length ? ` <span class="warn">· ${runningOnAuto(s, r.systemId).length} on auto rate (${Math.round(AUTO_RATE * 100)}%)</span>` : ''}`}</div>
-      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${tab('log', 'Log')}</nav>
+      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${s.settings.adminTools !== false ? this.btn('Resources', 'cheat-open') + ' ' : ''}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>${runningOnAuto(s, r.systemId).length ? ` <span class="warn">· ${runningOnAuto(s, r.systemId).length} on auto rate (${Math.round(AUTO_RATE * 100)}%)</span>` : ''}`}</div>
+      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${s.replicants.length > 1 || s.start === 'poc4' ? tab('inbox', unread(s, r.id).length ? `Messages (${unread(s, r.id).length})` : 'Messages') : ''}${tab('research', r.shared.some((t) => !has(r, t)) ? 'Research (!)' : 'Research')}${tab('log', 'Log')}</nav>
     </header>`;
   }
 
   private needsList(): string {
     const items = needsYou(this.state);
     if (!items.length) return '<p class="quiet">Nothing needs you. Everything is humming along.</p>';
-    return `<ul class="needs">${items.map((n) => `<li>! ${esc(n.text)} ${n.action ? this.btn(n.action.label, 'screen', `${n.action.screen}|${n.action.select ?? ''}`) : ''}</li>`).join('')}</ul>`;
+    return `<ul class="needs">${items.map((n) => `<li class="${this.fresh(`need-${n.text}`).trim()}">! ${esc(n.text)} ${n.action ? this.btn(n.action.label, 'screen', `${n.action.screen}|${n.action.select ?? ''}`) : ''}</li>`).join('')}</ul>`;
   }
 
   private jobRows(): string {
@@ -450,13 +818,17 @@ export class App {
         p.kind === 'survey' ? 'Sensors · sky survey' :
         p.kind === 'salvage' ? 'Salvage · stripping the derelict' :
         p.kind === 'deliver' ? `Drone ${p.droneId} · ${p.leg === 'out' ? 'delivering from' : 'returning to'} ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}` :
+        p.kind === 'research' ? `Research · ${tech(p.techId).name}` :
+        p.kind === 'reconcileTech' ? `Research · Reconcile ${tech(p.techId).name}` :
         p.kind === 'reconcile' ? `Comms · Reconcile with ${s.replicants.find((x) => x.id === p.withId)?.name ?? '?'}` :
         `Drone ${p.droneId} · flying to ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}`;
       const when = j.status === 'running' ? this.remaining(j.endsAt) : p.kind === 'build' ? `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))})` : 'waiting';
       const skip = j.status === 'running' ? this.btn('Skip', 'skip', j.id) : '';
-      return `<tr><td>${esc(what)}</td><td class="num">${when}</td><td>${skip}</td></tr>`;
+      const pct = j.status === 'running' ? (100 * (s.clock.simTimeMs - j.startsAt)) / Math.max(1, j.endsAt - j.startsAt) : 0;
+      const bar = j.status === 'running' ? this.bar(pct, j.endsAt - s.clock.simTimeMs) : '';
+      return `<tr class="${this.fresh(`job-${j.id}`).trim()}"><td>${esc(what)}</td><td class="jobbar">${bar}</td><td class="num">${when}</td><td>${skip}</td></tr>`;
     });
-    return `<table><tr><th>Active jobs</th><th class="num">real time left</th><th class="quiet">testing</th></tr>${rows.join('')}</table>`;
+    return `<table><tr><th>Active jobs</th><th>progress</th><th class="num">real time left</th><th class="quiet">testing</th></tr>${rows.join('')}</table>`;
   }
 
   private bridge(): string {
@@ -481,11 +853,20 @@ export class App {
       const g = poc3Progress(s);
       goal = `<p class="goal">POC 3 goal: build two copies (${Math.min(2, g.copies)}/2), get one to another star (${Math.min(1, g.abroad)}/1), and be all three (${Math.min(3, g.inhabited)}/3). ${this.btn('Family', 'screen', 'family')}</p>`;
     }
+    if (s.start === 'poc4') {
+      const g = s.goals ?? {};
+      const tick = (b?: boolean) => (b ? '✓' : '○');
+      goal = `<p class="goal">POC 4 goal: ${tick(g.researched)} research a tech · ${tick(g.sharedAbroad)} send it to a copy at another star · ${tick(g.reconciledShared)} have a copy Reconcile a shared tech · ${tick(g.actedOnMessage)} act on a warning or request. ${this.btn('Research', 'screen', 'research')} ${this.btn('Messages', 'screen', 'inbox')}</p>`;
+    }
+    const urgentList = unread(s, r.id).filter((m) => m.type === 'warning');
+    const urgent = urgentList.length ? `<div class="urgent${this.fresh(`urgent-${urgentList[0]!.id}`)}">⚠ ${urgentList.length} unread warning${urgentList.length === 1 ? '' : 's'}: ${esc(urgentList[0]!.subject)} ${this.btn('Read', 'screen', 'inbox')}</div>` : '';
+    const nUnread = unread(s, r.id).length;
+    const inboxLine = s.replicants.length > 1 ? `<p>Messages: ${nUnread ? `<b class="badge${this.fresh(`unread-${nUnread}`)}">${nUnread} unread</b>` : 'none unread'} · ${s.messages.filter((m) => m.from === r.id && m.deliveredAt === undefined).length} in flight ${this.btn('Open', 'screen', 'inbox')}</p>` : '';
     const others = s.settings.needsFlagsOn ? s.replicants.filter((x) => x.id !== r.id && needsYou(s, x).length) : [];
     const flags = others.length ? `<p class="quiet">Other copies have something waiting: ${others.map((x) => this.btn(`● ${x.name}`, 'switch', `${x.id}|flag`)).join(' ')}</p>` : '';
-    return `${goal}<h2>Needs you</h2>${this.needsList()}${flags}${trip}
+    return `${urgent}${goal}<h2>Needs you</h2>${this.needsList()}${flags}${inboxLine}${trip}
       <h2>Jobs</h2>${this.jobRows()}
-      <p>Drones: ${myDrones.length}/${maxDrones(r)}, ${mining} mining · Operations here: ${s.operations.filter((o) => o.systemId === r.systemId).length}</p>
+      <p>Drones: ${myDrones.length} (hand-steered ${manualCount(s, r)}/${maxDrones(r)}, autonomous ${autoCount(s, r)}/${autonomyCap(r)}), ${mining} mining · Operations here: ${s.operations.filter((o) => o.systemId === r.systemId).length}</p>
       <h2>Recent</h2>${recent ? `<ul class="log">${recent}</ul>` : '<p class="quiet">Nothing yet.</p>'}
       ${this.surveyView()}`;
   }
@@ -509,12 +890,13 @@ export class App {
   private timelineLine(t: TimelineItem): string {
     const who = this.state.replicants.find((r) => r.id === t.rid);
     const sign = who && t.kind === 'log' && this.state.replicants.length > 1 ? ` <span class="sign" style="color:${who.color}">— ${esc(who.name)}</span>` : '';
-    return `<li class="${t.kind}"><span class="quiet">${formatGameDate(t.time)}</span> ${esc(t.text)}${sign}</li>`;
+    const typed = this.fresh(`tl-${t.time}-${t.text.slice(0, 40)}`) ? ' type' : '';
+    return `<li class="${t.kind}${typed}"><span class="quiet">${formatGameDate(t.time)}</span> ${esc(t.text)}${sign}</li>`;
   }
 
   private surveyView(): string {
     if (this.ui.surveyDone || this.ui.digest || this.now() - this.sessionStart < SURVEY_AFTER_MS) return '';
-    const qs = this.state.start === 'poc3' ? [...SURVEY_QUESTIONS, ...POC3_QUESTIONS] : this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
+    const qs = this.state.start === 'poc4' ? [...SURVEY_QUESTIONS, ...POC4_QUESTIONS] : this.state.start === 'poc3' ? [...SURVEY_QUESTIONS, ...POC3_QUESTIONS] : this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
     const rows = qs.map((q, i) => `<div>${esc(q)} ${[1, 2, 3, 4, 5].map((v) => `<button class="${this.ui.survey[i] === v ? 'on' : ''}" data-act="survey" data-arg="${i}|${v}">${v}</button>`).join('')}</div>`).join('');
     return `<div class="survey"><h3>Quick check-in survey (1 = no, 5 = very)</h3>${rows}
       <textarea id="survey-note" rows="2" placeholder="Anything else? (optional)"></textarea>
@@ -524,8 +906,9 @@ export class App {
   private ship(): string {
     const r = pov(this.state);
     const c = r.components;
+    const chainOf = (next: BuildId | null) => (Object.values(UPGRADE_CHAIN) as readonly (readonly BuildId[])[]).find((l) => next && l.includes(next)) ?? [];
     const row = (name: string, lvl: number, now: string, next: BuildId | null, nextText: string) =>
-      `<tr><td>${name}</td><td class="num">${lvl}</td><td>${now}</td><td>${next ? nextText : '<span class="quiet">max for POC 1</span>'}</td>
+      `<tr class="${next && this.state.jobs.some((j) => j.ownerId === r.id && j.status === 'running' && j.payload.kind === 'build' && j.payload.buildId === next) && this.anim() ? 'building' : ''}${this.anim() && this.recent((e) => e.type === 'build.finished' && e.replicantId === r.id && (chainOf(next).includes(e.buildId) || (!next && name.length > 0 && BUILD_NAMES[e.buildId].startsWith(name)))) ? ' levelup' : ''}" style="${this.phase(1800)}"><td>${name}</td><td class="num">${lvl}</td><td>${now}</td><td>${next ? nextText : '<span class="quiet">max for POC 1</span>'}</td>
        <td>${next ? `${costText(next)} · ${formatDuration(BUILDS[next].timeMs / fabricatorSpeed(r))}` : ''}</td><td>${next ? this.btn('Upgrade', 'build', next) : ''}</td></tr>`;
     const pick = <T>(lvl: number, list: T[]): T | null => list[lvl - 1] ?? null;
     const copyNext: BuildId | null = (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage] ?? null;
@@ -548,15 +931,30 @@ export class App {
     <h2>Replicate Yourself</h2>
     ${c.fabricator < 2
       ? `<p class="quiet">${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Building a copy of yourself needs Fabricator 2. Upgrade the fabricator above to unlock it.</p>`
-      : `<p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. A new copy gets the spec below, one drone and a copy of what you know.</p>
+      : `<p>${this.copyPips(r)} ${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. A new copy gets the spec below, one drone and a copy of what you know.</p>
     <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>
     ${this.specPicker()}`}`;
+  }
+
+  /** Three pips for the copy stages: filled when built, shimmering while one builds. */
+  private copyPips(r: Replicant): string {
+    const running = this.state.jobs.find((j) => j.ownerId === r.id && j.status === 'running' && j.payload.kind === 'build' && j.payload.buildId.startsWith('copy'));
+    const pips = [0, 1, 2].map((i) => {
+      const cls = i < r.copyStage ? 'pip done' : running && i === r.copyStage ? 'pip building' : 'pip';
+      return `<span class="${cls}" style="${this.phase(1800)}"></span>`;
+    }).join('');
+    return this.anim() ? `<span class="pips" title="Copy stages">${pips}</span>` : `<span class="ascii">[${'#'.repeat(r.copyStage)}${'-'.repeat(3 - r.copyStage)}]</span>`;
   }
 
   private system(): string {
     const s = this.state;
     const r = pov(s);
-    if (r.transit) return `<h2>Between stars</h2><p>Bound for ${esc(systemName(s, r.transit.toSystemId))}, arriving in ${this.remaining(r.transit.arriveAt)}. Nothing out here but me and the hold.</p>`;
+    if (r.transit) {
+      const t = r.transit;
+      const pct = (100 * (s.clock.simTimeMs - t.departAt)) / (t.arriveAt - t.departAt);
+      const field = this.anim() ? `<div class="starfield" style="${this.phase(60000)}"></div>` : '';
+      return `<h2>Between stars</h2>${field}<p>Bound for ${esc(systemName(s, t.toSystemId))}, arriving in ${this.remaining(t.arriveAt)}. Nothing out here but me and the hold.</p>${this.bar(pct, t.arriveAt - s.clock.simTimeMs)}`;
+    }
     const sys = this.here();
     const dist = { near: 'near', mid: 'mid', far: 'far', veryFar: 'v. far' };
     const known = (b: (typeof sys.bodies)[number]) => {
@@ -590,6 +988,7 @@ export class App {
     const auto = runningOnAuto(s, sys.id);
     const autoNote = auto.length ? `<p class="goal">Running on auto: ${auto.length} operation${auto.length === 1 ? '' : 's'} away from your ship ${auto.length === 1 ? 'mines' : 'mine'} at the auto rate (${Math.round(AUTO_RATE * 100)}% of full) and ${auto.length === 1 ? 'holds' : 'hold'} the output in ${auto.length === 1 ? 'its' : 'their'} store. Orbit a body to collect from it at full rate; when a store fills, a drone flies it to the nearest ship.</p>` : '';
     return `${autoNote}<h2>${esc(systemName(s, sys.id))}${starCustom} ${this.btn('Rename star', 'rename', sys.id)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it · hover a class for what it means</p>${derelict}
+      ${this.systemDiagram(sys)}
       <table><tr><th>Body</th><th>Class</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th><th class="num">Mining per hour</th></tr>${rows.join('')}</table>
       ${this.bodyPanel()}${this.dronePanel()}`;
   }
@@ -653,7 +1052,9 @@ export class App {
       <div class="choice"><h3>POC 3 start: copies</h3><p>The developed home with Drive 2 and enough stock for a copy right away. Name the original and pick three interests; copies take their nicknames from them. Goal: build two copies, get one to another star, and be all three.</p>
         <p>Name: <input id="orig-name" maxlength="24" value="${esc(this.pendingName || 'Replicant-1')}" /></p>
         <p>Interests (${this.ui.interests.length}/3): ${Object.keys(INTERESTS).map((i) => `<button class="${this.ui.interests.includes(i) ? 'on' : ''}" data-act="interest" data-arg="${i}">${i}</button>`).join(' ')}</p>
-        ${this.btn('Start with copies', 'start', 'poc3', this.ui.interests.length !== 3)}</div>
+        ${this.btn('Start with copies', 'start', 'poc3', this.ui.interests.length !== 3)}
+        <p><b>POC 4 start: messages and research.</b> The same, plus two more copies already at two other stars. Talk across light-years, research per copy, share techs. Uses the name and interests above.</p>
+        ${this.btn('Start spread across three stars', 'start', 'poc4', this.ui.interests.length !== 3)}</div>
       <div class="choice"><h3>POC 2 start: exploration</h3><p>The home system is already developed (three powered operations, Fabricator 2, Sensors 2, Cargo 2, four drones) and old sky data hints at a derelict probe out there. Goal: visit three other stars and salvage a derelict.</p>${this.btn('Start at the edge of the system', 'start', 'poc2')}</div>
     </div>`;
   }
@@ -677,12 +1078,13 @@ export class App {
       const flag = !self && s.settings.needsFlagsOn && needsYou(s, r).length ? `<span class="warn" title="">● needs you</span>` : '';
       return `<tr class="${self ? 'sel' : ''}"><td><b style="color:${r.color}">● ${esc(r.name)}</b>${r.generation ? ` <span class="quiet">gen ${r.generation}</span>` : ' <span class="quiet">original</span>'}</td>
         <td>${parent ? esc(parent.name) : '-'}</td><td>${self ? esc(where) : where}</td><td>${doing}</td><td class="quiet">${esc(r.quirk)}</td><td>${flag}</td>
-        <td>${self ? '<span class="quiet">current</span>' : this.btn(`Switch to ${r.name}`, 'switch', `${r.id}|roster`)}${self ? '' : ' ' + this.reconcileBtn(me, r)}</td></tr>`;
+        <td>${self ? `<span class="quiet">current</span> ${this.btn(`Reports: ${r.reportLevel}`, 'report-level')}` : `${this.btn(`Switch to ${r.name}`, 'switch', `${r.id}|roster`)} ${this.btn('Message', 'compose', r.id)} ${this.reconcileBtn(me, r)}`}</td></tr>`;
     });
     const hint = s.replicants.length === 1 ? '<p class="quiet">Just you so far. Build a copy on the Ship screen (three stages, needs Fabricator 2).</p>' : '';
     return `<h2>Family</h2>
       <p class="quiet">You are one copy at a time. Where the others are and what they are doing is what ${esc(me.name)} saw when you last shared a system, with its age. Switching is instant and free.</p>${hint}
-      <table><tr><th>Copy</th><th>Parent</th><th>Where (last known)</th><th>Doing</th><th>Quirk</th><th></th><th></th></tr>${rows.join('')}</table>`;
+      <table><tr><th>Copy</th><th>Parent</th><th>Where (last known)</th><th>Doing</th><th>Quirk</th><th></th><th></th></tr>${rows.join('')}</table>
+      ${this.composeView()}`;
   }
 
   private reconcileBtn(me: Replicant, r: Replicant): string {
@@ -743,8 +1145,11 @@ export class App {
     const svg = `<svg viewBox="-21 -21 42 42" role="img" aria-label="Star map">
       ${[5, 10, 15, 20].map((ly) => `<circle cx="0" cy="0" r="${ly}" fill="none" stroke="#21262d" stroke-width="0.05"/>`).join('')}
       <circle cx="${pos.x}" cy="${pos.y}" r="${range}" fill="#58a6ff" fill-opacity="0.04" stroke="#58a6ff" stroke-opacity="0.5" stroke-width="0.06" stroke-dasharray="0.4 0.3"/>
-      ${path}${dots}${this.copyMarkers()}
-      <polygon points="${pos.x},${pos.y - 0.7} ${pos.x - 0.45},${pos.y + 0.35} ${pos.x + 0.45},${pos.y + 0.35}" fill="none" stroke="#3fb950" stroke-width="0.12"/>
+      ${path}${dots}${this.copyMarkers()}${this.lightFronts()}
+      ${this.recent((e) => e.type === 'survey.finished' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="${range}" class="sweep" style="--r:${range}px"/>` : ''}
+      ${this.recent((e) => e.type === 'message.arrived' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="2" class="ping"/>` : ''}
+      ${(() => { const p2 = r.transit ? (() => { const a = s.systems.find((x) => x.id === r.transit!.fromSystemId)!; const b = s.systems.find((x) => x.id === r.transit!.toSystemId)!; const f = Math.min(1, (now + 1000 - r.transit!.departAt) / (r.transit!.arriveAt - r.transit!.departAt)); return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }; })() : pos;
+        return `<g class="fly" style="--x0:${pos.x}px;--y0:${pos.y}px;--x1:${p2.x}px;--y1:${p2.y}px"><polygon points="0,-0.7 -0.45,0.35 0.45,0.35" fill="none" stroke="#3fb950" stroke-width="0.12"/></g>`; })()}
     </svg>`;
     const surveying = s.jobs.some((j) => j.payload.kind === 'survey');
     const surveyBtn = r.transit ? this.btn('Sky survey: not while between stars', 'skysurvey', '', true)
@@ -753,8 +1158,31 @@ export class App {
     return `<h2>Star map</h2>
       <p class="quiet">Brighter dots = fresher data · grey = never observed · ◆ derelict signal · ring = visited · dashed circle = sensor range · ▲ the ship. Light is slow: a star 10 ly away is seen as it was 10 years ago.</p>
       <p>${surveyBtn}</p>
-      <div class="mapwrap">${svg}<div class="starpanel">${this.starPanel()}</div></div>
+      ${this.anim() ? '' : this.outboxText()}
+      <div class="mapwrap">${this.anim() ? svg : ''}<div class="starpanel">${this.starPanel()}</div></div>
       ${this.starTable()}`;
+  }
+
+  /** Light fronts of this copy's messages still in flight: rings growing at light speed from where each was sent. */
+  private lightFronts(): string {
+    const s = this.state;
+    const now = s.clock.simTimeMs;
+    return s.messages.filter((m) => m.from === s.pov && m.deliveredAt === undefined).map((m) => {
+      const r0 = frontRadiusLy(m, now);
+      const to = s.replicants.find((x) => x.id === m.to);
+      return `<circle cx="${m.origin.x}" cy="${m.origin.y}" r="${Math.max(0.05, r0).toFixed(3)}" class="front" stroke="${to?.color ?? '#a5d6ff'}" style="${this.phase(3000)}"/>`;
+    }).join('');
+  }
+
+  /** Text-only stand-in for light fronts. */
+  private outboxText(): string {
+    const s = this.state;
+    const now = s.clock.simTimeMs;
+    const lines = s.messages.filter((m) => m.from === s.pov && m.deliveredAt === undefined).map((m) => {
+      const pct = Math.round((100 * (now - m.sentAt)) / Math.max(1, m.arriveAt - m.sentAt));
+      return `<li>Message to ${esc(s.replicants.find((x) => x.id === m.to)?.name ?? '?')}: ${pct}% of the way, arrives in ${this.remaining(m.arriveAt)}</li>`;
+    });
+    return lines.length ? `<ul>${lines.join('')}</ul>` : '';
   }
 
   /** Other copies at their last known positions (as this copy remembers them), faded by age. */
@@ -839,7 +1267,10 @@ export class App {
       <h2>Settings</h2>
       <p>Mode: ${this.btn(st.directivesOn ? 'Keep busy (directives on)' : 'Wait for me (directives off)', 'setting', 'directivesOn')}
          Framejacking: ${this.btn(st.framejackingOn ? 'On' : 'Off', 'setting', 'framejackingOn')}
-         Needs flags for other copies: ${this.btn(st.needsFlagsOn ? 'On' : 'Off', 'setting', 'needsFlagsOn')}</p>
+         Needs flags for other copies: ${this.btn(st.needsFlagsOn ? 'On' : 'Off', 'setting', 'needsFlagsOn')}
+         Message delay: ${this.btn(st.instantMessages ? 'Instant (testing)' : 'Light speed', 'setting', 'instantMessages')}
+         Animations: ${this.btn(this.anim() ? 'On' : 'Text only', 'anim-toggle')}</p>
+      ${this.state.cheatsUsed ? '<p class="quiet">This save has used the admin resource cheat sheet.</p>' : ''}
       <p class="quiet">Drone idle time so far: ${idlePct}% · Lost to full hold: ${(['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `${Math.round(this.state.stats.lostToCap[k])}${k[0]!.toUpperCase()}`).join(' ')}</p>
       <p>${this.btn('Export save', 'export-save')} ${this.btn('Export telemetry', 'export-telemetry')} ${this.btn('New game', 'newgame')}</p>`;
   }
@@ -852,7 +1283,7 @@ export class App {
       <h2>While you were out</h2>
       <p class="quiet">${formatDuration(d.awayMs)} real · ${formatGameDate(d.fromSim)} to ${formatGameDate(d.toSim)}</p>
       <h3>Needs you</h3>${d.needs.length ? `<ul class="needs">${d.needs.map((n) => `<li>! ${esc(n.text)} ${n.action ? this.btn(n.action.label, 'screen', `${n.action.screen}|${n.action.select ?? ''}`) : ''}</li>`).join('')}</ul>` : '<p class="quiet">Nothing.</p>'}
-      <h3>Finished</h3>${finished.length ? `<ul>${finished.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '<p class="quiet">Nothing finished.</p>'}
+      <h3>Finished</h3>${finished.length ? `<ul>${finished.map((t, i) => `<li class="${this.fresh(`dg-${d.toSim}-${i}`).trim()}" style="animation-delay:${i * 40}ms">${esc(t)}</li>`).join('')}</ul>` : '<p class="quiet">Nothing finished.</p>'}
       <h3>Gathered</h3><p>${gained}${lost ? ' (hold hit its cap; some was lost)' : ''}</p>
       ${(() => { const l = this.state.log.filter((x) => x.time > d.fromSim && x.time <= d.toSim).slice(-2); return l.length ? `<h3>From the log</h3><ul class="log">${l.map((x) => `<li class="log">${esc(x.text)}</li>`).join('')}</ul>` : ''; })()}
       <p>${this.btn('Continue', 'dismiss')}</p>

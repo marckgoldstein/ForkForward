@@ -6,6 +6,7 @@ import { cargoCap, fabricatorSpeed } from '../sim/sim';
 import { GameState } from '../sim/state';
 import { INTERESTS, pov } from '../sim/family';
 import { defaultName, nameOf } from '../sim/names';
+import { RECONCILE_TECH_MS, RESEARCH, TECHS } from '../sim/research';
 import { BUILD_NAMES, bodyName, costText } from './text';
 
 // Verbose hover help for every clickable thing. Built at hover time from the element's
@@ -42,6 +43,8 @@ const SCREENS: Record<string, string> = {
   system: 'System: the bodies in the system the ship is in, what you know about their deposits, operations, mining rates, drones and salvage.',
   map: 'Star map: nearby stars, how old your information about each one is, sky surveys and interstellar travel.',
   family: 'Family: every copy, where it was when you last saw it, its quirk, and the Switch button to become it.',
+  inbox: 'Messages: what reached this copy (reports, requests, shared research, warnings, chatter), with when each was sent and received, plus the Outbox with light fronts in flight.',
+  research: 'Research: 12 techs in 4 branches, per copy. Research, see who else knows what, and Reconcile techs other copies shared.',
   log: 'Log: the replicant\'s journal and event history, plus settings, exports and New game.',
 };
 
@@ -83,7 +86,9 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
     case 'skip': tip = 'Testing tool: jump the whole simulation forward to the moment this job finishes. Everything else (mining, other jobs, the galaxy) advances by the same amount.'; break;
     case 'framejack': tip = 'Framejack: spend 1 charge to run the clock at 3x for the next 10 real minutes. Charges build at 1 per hour up to your computer core\'s cap.'; break;
     case 'setting':
-      tip = a === 'directivesOn'
+      tip = a === 'instantMessages'
+        ? 'Testing comparison: messages arrive almost at once instead of at light speed, so you can feel the game with and without the delay. Messages already in flight keep their arrival time.'
+        : a === 'directivesOn'
         ? 'Keep busy: drones follow their directives and builds queue up while you\'re away. Wait for me: one build at a time, no directives, so nothing happens without you.'
         : a === 'needsFlagsOn' ? 'Show a flag when another copy has something waiting, even though this copy could not know it. Turn off to play strictly one mind at a time.'
         : 'Turn the framejacking mechanic on or off. Off, charges stop building.';
@@ -146,6 +151,34 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       tip = `Info Reconcile with ${o?.name ?? 'this copy'}: ten minutes of comparing notes. You both end up with the newest star reports, the newest sightings of other copies, and each other's names for stars and planets (the more recent name wins). Both copies must be in the same system.`;
       break;
     }
+    case 'anim-toggle': tip = 'Switch between animations and a covert text-only mode: no motion, no shapes, one muted color, and every graphic as text. Shortcut: T. Your choice is saved.'; break;
+    case 'inbox-tab': tip = a === 'out' ? 'Messages you sent: where each light front is and when it arrives.' : 'Messages that reached this copy, newest first.'; break;
+    case 'inbox-filter': tip = a === 'all' ? 'Show every message type.' : `Show only ${a} messages.`; break;
+    case 'open-msg': tip = 'Open this message (marks it read). Requests and warnings have one-click actions.'; break;
+    case 'goto-star': tip = 'Open the star map with this star selected, so you can plan a trip or check what you know about it.'; break;
+    case 'research': {
+      const t = TECHS.find((x) => x.id === a);
+      tip = t ? `Research ${t.name} (tier ${t.tier}): ${t.effect} Takes ${formatDuration(RESEARCH.timeMs[t.tier - 1]!)} real time, costs ${RESEARCH.rare[t.tier - 1]} rare and draws ${POWER_DRAW.scan} ship power. One research at a time per copy. Only this copy learns it; share it by message or a same-system Reconcile.` : null;
+      break;
+    }
+    case 'reconcileTech': {
+      const t = TECHS.find((x) => x.id === a);
+      tip = t ? `Reconcile ${t.name}: fold the shared research into this copy's own knowledge. Takes ${formatDuration(RECONCILE_TECH_MS)}, no materials. Branch order still applies.` : null;
+      break;
+    }
+    case 'reply-tech': tip = 'Send this tech back to the copy that asked, as a research package. It travels at light speed and they still need to Reconcile it.'; break;
+    case 'compose': tip = 'Write to this copy. Messages travel at light speed, about 52 real minutes per light-year, and chase the recipient if it moves. They read it when you next switch into them.'; break;
+    case 'compose-kind':
+      tip = a === 'note' ? 'A free-text note.' : a === 'come' ? 'Ask them to come to a star. When they read it, they get a button to plan the trip.' : a === 'research' ? 'Ask them to research a tech. They get a one-click Research button.' : a === 'sendTech' ? 'Ask them to send you a tech they know.' : 'Send a research package: techs you know. They need a short Reconcile for each.';
+      break;
+    case 'compose-tech': tip = 'Include or leave out this tech in the package.'; break;
+    case 'compose-send': tip = 'Send at light speed. You can follow it in the Outbox, and on the star map as a growing light ring.'; break;
+    case 'compose-cancel': tip = 'Discard this message.'; break;
+    case 'report-level': tip = 'Which events this copy reports to the others automatically. Important: arrivals, new copies, techs, warnings. All: those plus a routine report every 10 game years. Off: nothing automatic (warnings still go out). More copies means more messages.'; break;
+    case 'cheat-open': tip = 'Admin testing tool: set the amount of each resource here (or in the hold between stars). Like Skip, it goes away in the full game, and using it marks the save as "cheats used".'; break;
+    case 'cheat-quick': tip = 'Fill in this amount (press Apply to set it).'; break;
+    case 'cheat-apply': tip = 'Set the resources to the amounts typed, lowered to the cap if needed.'; break;
+    case 'cheat-close': tip = 'Close without changing anything.'; break;
     case 'arrived-close': tip = 'Close the summary and take over this copy.'; break;
   }
   if (!tip) return null;

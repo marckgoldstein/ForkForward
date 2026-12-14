@@ -8,7 +8,7 @@ import { pov } from '../sim/family';
 import { Replicant } from '../sim/state';
 
 export interface NeedsYou { text: string; action?: { label: string; screen: Screen; select?: string } }
-export type Screen = 'bridge' | 'ship' | 'system' | 'map' | 'family' | 'log';
+export type Screen = 'bridge' | 'ship' | 'system' | 'map' | 'family' | 'inbox' | 'research' | 'log';
 
 /** Things the player should act on, shown at the top of the bridge and the digest. */
 export function needsYou(state: GameState, r: Replicant = pov(state)): NeedsYou[] {
@@ -23,6 +23,8 @@ export function needsYou(state: GameState, r: Replicant = pov(state)): NeedsYou[
       out.push({ text: `${bodyName(state, op.bodyId)} operation will stop if you leave (no reactor)`, action: { label: 'Build reactor', screen: 'system', select: op.bodyId } });
     }
   }
+  const sharedWaiting = r.shared.filter((t) => !(r.techs ?? []).includes(t));
+  if (sharedWaiting.length) out.push({ text: `${sharedWaiting.length} shared tech(s) waiting for a Reconcile`, action: { label: 'Research', screen: 'research' } });
   const waiting = state.drones.filter((d) => d.state === 'awaiting' && d.systemId === sys.id && d.ownerId === r.id);
   if (waiting.length) out.push({ text: `${waiting.length} hand-steered drone(s) waiting for a ship; give them a directive to work on their own`, action: { label: 'Drones', screen: 'system' } });
   const idle = state.drones.filter((d) => d.state === 'idle' && d.systemId === sys.id && d.ownerId === r.id);
@@ -37,9 +39,13 @@ export function needsYou(state: GameState, r: Replicant = pov(state)): NeedsYou[
     if (p.visited >= 3 && p.salvaged >= 1) out.push({ text: 'POC 2 goal reached: three new stars visited and a derelict salvaged. Thank you for testing!' });
   }
   if (state.start === 'poc1' && state.replicants.length > 1) out.push({ text: 'The first copy is complete. POC 1 is done: thank you for testing!' });
+  if (state.start === 'poc4' && state.goals) {
+    const g = state.goals;
+    if (g.researched && g.sharedAbroad && g.reconciledShared && g.actedOnMessage) out.push({ text: 'POC 4 goal reached: researched, shared across light-years, reconciled, and acted on a message. Thank you for testing!' });
+  }
   if (state.start === 'poc3') {
     const p = poc3Progress(state);
-    if (p.copies >= 2 && p.abroad >= 1 && p.inhabited >= 3) out.push({ text: 'POC 3 goal reached: two copies built, one at another star, and you have been all three. Thank you for testing!' });
+    if (p.copies >= 2 && p.abroad >= 1 && p.inhabited >= 3 && state.start === 'poc3') out.push({ text: 'POC 3 goal reached: two copies built, one at another star, and you have been all three. Thank you for testing!' });
   }
   return out;
 }
