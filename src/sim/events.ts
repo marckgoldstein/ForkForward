@@ -14,4 +14,7 @@ export type SimEvent = { time: number } & (
   | { type: 'copy.finished'; replicantId: string }
   | { type: 'drone.moved'; droneId: string; operationId: string }
   | { type: 'framejack.started'; replicantId: string }
+  | { type: 'survey.finished'; observed: number; changes: { systemId: string; ageYears: number; notes: string[] }[] }
+  | { type: 'salvage.finished'; systemId: string; metals: number; rare: number; found: boolean }
+  | { type: 'jump.finished'; systemId: string; ageYears: number | null; notes: string[]; wrong: boolean }
 );

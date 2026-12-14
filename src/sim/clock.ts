@@ -14,14 +14,22 @@ export function offlineSimMs(awayMs: number): number {
 /** Game date derived from simulation time: 1 real minute = 1 game week. */
 export function gameDate(simMs: number): { year: number; week: number } {
   const days = (simMs / MIN) * CLOCK.gameDaysPerRealMinute;
+  // Galaxy history can predate the start, so days may be negative.
   const year = CLOCK.startYear + Math.floor(days / 365);
-  const week = Math.min(52, Math.floor((days % 365) / 7) + 1);
+  const week = Math.min(52, Math.floor((((days % 365) + 365) % 365) / 7) + 1);
   return { year, week };
 }
 
 export function formatGameDate(simMs: number): string {
   const { year, week } = gameDate(simMs);
   return `Week ${week}, ${year}`;
+}
+
+/** "as of Week 12, 2203 (31 years old)" for a picture that was true at `asOf`. */
+export function formatAge(asOf: number, now: number): string {
+  const years = (now - asOf) / ((365 / CLOCK.gameDaysPerRealMinute) * MIN);
+  const age = years < 1 ? 'less than a year old' : `${Math.round(years)} year${Math.round(years) === 1 ? '' : 's'} old`;
+  return `as of ${formatGameDate(asOf)} (${age})`;
 }
 
 export function formatDuration(ms: number): string {

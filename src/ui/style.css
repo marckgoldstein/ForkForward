@@ -31,3 +31,13 @@ ul.log li.log { color: #a5d6ff; }
 .survey div { margin: 4px 0; }
 .survey button.on { border-color: #58a6ff; color: #58a6ff; }
 textarea { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; width: 100%; box-sizing: border-box; }
+.goal { border-left: 3px solid #f0b72f; padding-left: 8px; color: #e6edf3; }
+.bar { height: 6px; background: #21262d; border-radius: 3px; max-width: 480px; }
+.bar div { height: 6px; background: #58a6ff; border-radius: 3px; }
+.mapwrap { display: flex; gap: 20px; align-items: flex-start; flex-wrap: wrap; }
+.mapwrap svg { width: 560px; max-width: 100%; height: auto; background: #010409; border: 1px solid #30363d; border-radius: 6px; }
+.mapwrap svg [data-act] { cursor: pointer; }
+.starpanel { flex: 1; min-width: 280px; }
+.starpanel .age { color: #f0b72f; }
+.start { max-width: 640px; margin: 60px auto; }
+.start .choice { border: 1px solid #30363d; border-radius: 6px; padding: 8px 16px 12px; margin: 12px 0; }

@@ -75,8 +75,40 @@ export const BUILDS = {
   copyHull: { cost: { metals: 450 }, timeMs: 2 * HOUR },
   copySystems: { cost: { volatiles: 150, rare: 30 }, timeMs: 2 * HOUR },
   copyImprint: { cost: { rare: 30 }, timeMs: 1 * HOUR },
+  drive2: { cost: { metals: 300, volatiles: 100, rare: 20 }, timeMs: 3 * HOUR },
+  drive3: { cost: { metals: 600, volatiles: 200, rare: 60 }, timeMs: 5 * HOUR },
 } as const satisfies Record<string, BuildDef>;
 
 export type BuildId = keyof typeof BUILDS;
 
 export const FRAMEJACK = { chargePerHour: 1, speed: 3, durationMs: 10 * MIN } as const;
+
+// ---------- POC 2: exploration ----------
+
+/** One game year in real ms (365 game days at 7 days per real minute, about 52 real minutes). */
+export const YEAR_MS = (365 / CLOCK.gameDaysPerRealMinute) * MIN;
+
+export const DRIVE = {
+  /** Speed as a fraction of light speed by drive level; level 1 is in-system only. */
+  speedC: [0, 0.25, 0.5],
+  fuelPerLy: 15,
+} as const;
+
+/** Sky survey range in light-years by sensor level. */
+export const SURVEY = { timeMs: 2 * HOUR, rangeLy: [8, 14, 20] } as const;
+export const SALVAGE_TIME = 1 * HOUR;
+
+export const GALAXY = {
+  stars: 40,
+  radiusLy: 20,
+  minSeparationLy: 1.2,
+  /** Timeline window per system, in game years relative to the start, and odds of a change per decade. */
+  fromYear: -80,
+  toYear: 260,
+  changePerDecade: 0.1,
+  goalDistanceLy: [8, 13.5],
+} as const;
+
+export const POC2_START = {
+  stock: { metals: 900, volatiles: 600, rare: 60 },
+} as const;

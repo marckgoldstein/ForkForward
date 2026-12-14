@@ -14,6 +14,7 @@ export const BUILD_NAMES: Record<BuildId, string> = {
   sensors2: 'Sensors 2', sensors3: 'Sensors 3',
   fabricator2: 'Fabricator 2', fabricator3: 'Fabricator 3',
   computer2: 'Computer core 2',
+  drive2: 'Drive 2', drive3: 'Drive 3',
   copyHull: 'Copy: hull', copySystems: 'Copy: systems', copyImprint: 'Copy: mind imprint',
 };
 
@@ -30,6 +31,10 @@ export function costText(id: BuildId): string {
 export function bodyName(state: GameState, id: string | null | undefined): string {
   if (!id) return 'deep space';
   return state.systems.flatMap((s) => s.bodies).find((b) => b.id === id)?.name ?? id;
+}
+
+export function systemName(state: GameState, id: string | null | undefined): string {
+  return state.systems.find((s) => s.id === id)?.name ?? 'somewhere';
 }
 
 function opBody(state: GameState, opId: string): string {
@@ -50,6 +55,9 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'copy.finished': return 'The copy is complete. There are two of us now.';
     case 'drone.moved': return `Drone ${e.droneId} ran out of rock and is moving to the ${opBody(state, e.operationId)} operation.`;
     case 'framejack.started': return 'Framejacking engaged.';
+    case 'survey.finished': return `Sky survey complete: ${e.observed} star${e.observed === 1 ? '' : 's'} observed${e.changes.length ? `, ${e.changes.length} changed since last look` : ''}.`;
+    case 'salvage.finished': return e.found ? `Salvaged the derelict: +${e.metals} metals, +${e.rare} rare.` : 'The derelict was gone before salvage finished.';
+    case 'jump.finished': return `Arrived at ${systemName(state, e.systemId)}.`;
     case 'job.started': return null;
   }
 }

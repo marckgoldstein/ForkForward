@@ -1,13 +1,17 @@
-import { BUILDS, BuildId, Cost, Resource, SCAN_TIME, TRAVEL_TIME } from './config';
+import { BUILDS, BuildId, Cost, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, TRAVEL_TIME } from './config';
+import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
 import { Distance, DroneDirective, GameState, JobPayload } from './state';
-import { RESOURCES, body, maxDrones, newId, replicant, system } from './sim';
+import { RESOURCES, body, cargoCap, maxDrones, newId, replicant, system } from './sim';
 
 export type Command =
   | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string }
   | { type: 'scan'; replicantId: string; bodyId: string; level: 1 | 2 }
   | { type: 'travel'; replicantId: string; bodyId: string }
   | { type: 'assignDrone'; droneId: string; operationId: string | null }
-  | { type: 'setDirective'; droneId: string; directive: DroneDirective };
+  | { type: 'setDirective'; droneId: string; directive: DroneDirective }
+  | { type: 'survey'; replicantId: string }
+  | { type: 'salvage'; replicantId: string }
+  | { type: 'jump'; replicantId: string; systemId: string };
 
 export type Result = { ok: true } | { ok: false; error: string };
 
@@ -20,6 +24,7 @@ const UPGRADE_PATH: Partial<Record<BuildId, [keyof GameState['replicants'][numbe
   sensors2: ['sensors', 1], sensors3: ['sensors', 2],
   fabricator2: ['fabricator', 1], fabricator3: ['fabricator', 2],
   computer2: ['computer', 1],
+  drive2: ['drive', 1], drive3: ['drive', 2],
 };
 const COPY_STAGE: Partial<Record<BuildId, number>> = { copyHull: 1, copySystems: 2, copyImprint: 3 };
 
@@ -37,7 +42,50 @@ function queueJob(state: GameState, ownerId: string, durationMs: number, payload
 
 /** Validate and apply a player command at the current sim time. Costs are paid when a build is queued. */
 export function apply(state: GameState, cmd: Command): Result {
+  if ('replicantId' in cmd && replicant(state, cmd.replicantId).transit) return fail('The ship is between stars');
   switch (cmd.type) {
+    case 'survey': {
+      const r = replicant(state, cmd.replicantId);
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'survey')) return fail('A sky survey is already running');
+      queueJob(state, r.id, SURVEY.timeMs, { kind: 'survey' });
+      return { ok: true };
+    }
+    case 'salvage': {
+      const r = replicant(state, cmd.replicantId);
+      const d = presentDerelict(state, r.systemId);
+      if (!d) return fail('No derelict here');
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'salvage')) return fail('Already salvaging');
+      queueJob(state, r.id, SALVAGE_TIME, { kind: 'salvage', derelictId: d.id });
+      return { ok: true };
+    }
+    case 'jump': {
+      const r = replicant(state, cmd.replicantId);
+      if (r.components.drive < 2) return fail('Needs Drive 2');
+      if (cmd.systemId === r.systemId) return fail('Already here');
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind !== 'droneTravel')) return fail('Finish or wait for the current jobs first');
+      const from = system(state, r.systemId);
+      const to = system(state, cmd.systemId);
+      const ly = distanceLy(from, to);
+      const fuel = fuelFor(ly);
+      if (from.stockpile.volatiles < fuel) return fail(`Needs ${fuel} volatiles for fuel`);
+      const now = state.clock.simTimeMs;
+      from.stockpile.volatiles -= fuel;
+      // Load what fits in the hold; each system keeps its own stockpile.
+      const cap = cargoCap(r);
+      for (const res of RESOURCES) {
+        const take = Math.min(cap, from.stockpile[res]);
+        r.hold[res] = take;
+        from.stockpile[res] -= take;
+      }
+      from.storageCap = Math.max(from.storageCap ?? 0, cap);
+      // Leaving freezes what we know of this system; it ages from now on.
+      (state.knowledge[r.id] ??= {})[from.id] = { level: 'visited', asOf: now, observedAt: now, data: snapshotAt(state, from.id, now) };
+      const duration = tripTimeMs(r, ly);
+      r.transit = { fromSystemId: from.id, toSystemId: to.id, departAt: now, arriveAt: now + duration };
+      r.location = null;
+      state.jobs.push({ id: newId(state, 'j'), ownerId: r.id, status: 'running', durationMs: duration, startsAt: now, endsAt: now + duration, payload: { kind: 'jump', fromSystemId: from.id, toSystemId: to.id } });
+      return { ok: true };
+    }
     case 'queueBuild': {
       const r = replicant(state, cmd.replicantId);
       const sys = system(state, r.systemId);
@@ -113,6 +161,7 @@ export function apply(state: GameState, cmd: Command): Result {
     case 'assignDrone': {
       const d = state.drones.find((x) => x.id === cmd.droneId);
       if (!d) return fail('No such drone');
+      if (replicant(state, d.ownerId).transit) return fail('The ship is between stars');
       state.jobs = state.jobs.filter((j) => !(j.payload.kind === 'droneTravel' && j.payload.droneId === d.id));
       if (cmd.operationId === null) {
         d.operationId = null;
@@ -121,6 +170,7 @@ export function apply(state: GameState, cmd: Command): Result {
       }
       const op = state.operations.find((o) => o.id === cmd.operationId);
       if (!op) return fail('No such operation');
+      if (op.systemId !== d.systemId) return fail('That operation is in another system');
       const here = state.drones.filter((x) => x.operationId === op.id && x.id !== d.id).length;
       if (here >= op.slots) return fail('That operation has no free slots');
       const b = body(system(state, op.systemId), op.bodyId);

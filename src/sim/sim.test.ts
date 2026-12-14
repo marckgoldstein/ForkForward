@@ -67,7 +67,7 @@ describe('operations and mining', () => {
   it('when power runs short the newest drone waits instead of failing silently', () => {
     const s = withMiningOp();
     for (const id of ['d200', 'd201', 'd202', 'd203']) {
-      s.drones.push({ id, ownerId: R, kind: 'general', operationId: s.operations[0]!.id, directive: 'keepMining', state: 'unpowered' });
+      s.drones.push({ id, ownerId: R, systemId: 's1', kind: 'general', operationId: s.operations[0]!.id, directive: 'keepMining', state: 'unpowered' });
     }
     s.operations[0]!.slots = 10;
     Object.assign(stock(s), { metals: 200, volatiles: 60 });

@@ -10,7 +10,9 @@ import {
   COMPONENTS as C,
   FRAMEJACK,
   TRAVEL_TIME,
+  YEAR_MS,
 } from './config';
+import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
 import { Body, Drone, GameState, Job, Operation, Replicant, StarSystem } from './state';
@@ -52,11 +54,34 @@ export function droneDraw(d: Drone): number {
 export function jobDraw(job: Job): number {
   if (job.status !== 'running') return 0;
   if (job.payload.kind === 'build') return POWER_DRAW.fabricator;
-  if (job.payload.kind === 'scan') return POWER_DRAW.scan;
+  if (job.payload.kind === 'scan' || job.payload.kind === 'survey' || job.payload.kind === 'salvage') return POWER_DRAW.scan;
   return 0;
 }
 export function newId(state: GameState, prefix: string): string {
   return `${prefix}${state.nextId++}`;
+}
+
+/** The replicant parked in a system, if any (not one in transit). */
+export function parkedIn(state: GameState, systemId: string): Replicant | undefined {
+  return state.replicants.find((r) => !r.transit && r.systemId === systemId);
+}
+
+/** Stockpile cap for a system: the hold of the replicant there, or of the last one to leave. */
+export function systemCap(state: GameState, sys: StarSystem): number {
+  const owner = parkedIn(state, sys.id);
+  return owner ? cargoCap(owner) : sys.storageCap ?? 0;
+}
+
+/** Add resources to a system's stockpile up to its cap; the rest is lost and counted. */
+export function deposit(state: GameState, sys: StarSystem, add: Partial<Record<Resource, number>>): void {
+  const cap = systemCap(state, sys);
+  for (const res of RESOURCES) {
+    const v = add[res] ?? 0;
+    if (v <= 0) continue;
+    const kept = Math.min(v, Math.max(0, cap - sys.stockpile[res]));
+    sys.stockpile[res] += kept;
+    state.stats.lostToCap[res] += v - kept;
+  }
 }
 
 // ---------- power ----------
@@ -121,8 +146,8 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
     }
   }
   for (const sys of state.systems) {
-    const owner = state.replicants.find((r) => r.systemId === sys.id);
-    const cap = owner ? cargoCap(owner) : 0;
+    if (!state.operations.some((o) => o.systemId === sys.id)) continue;
+    const cap = systemCap(state, sys);
     const gained: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
     const depleted: string[] = [];
     for (const op of state.operations.filter((o) => o.systemId === sys.id)) {
@@ -209,7 +234,7 @@ function startQueued(state: GameState, events: SimEvent[]): void {
       const kind = job.payload.kind;
       const busy = mine.some((j) => j.status === 'running' && j.payload.kind === kind);
       if (busy && kind !== 'droneTravel') continue;
-      const draw = kind === 'build' ? POWER_DRAW.fabricator : kind === 'scan' ? POWER_DRAW.scan : 0;
+      const draw = kind === 'build' ? POWER_DRAW.fabricator : kind === 'scan' || kind === 'survey' || kind === 'salvage' ? POWER_DRAW.scan : 0;
       if (draw > shipSpare(state, r)) continue;
       const duration = kind === 'build' ? job.durationMs / fabricatorSpeed(r) : job.durationMs;
       job.status = 'running';
@@ -223,11 +248,28 @@ function startQueued(state: GameState, events: SimEvent[]): void {
 
 function finish(state: GameState, job: Job, events: SimEvent[]): void {
   const r = replicant(state, job.ownerId);
-  const sys = system(state, r.systemId);
   const t = job.endsAt;
   const p = job.payload;
   state.jobs = state.jobs.filter((j) => j !== job);
+  if (p.kind === 'jump') return arrive(state, r, p.toSystemId, events);
+  const sys = system(state, r.systemId);
   switch (p.kind) {
+    case 'survey': {
+      const res = skySurvey(state, r);
+      events.push({ time: t, type: 'survey.finished', ...res });
+      break;
+    }
+    case 'salvage': {
+      const d = state.galaxy.derelicts.find((x) => x.id === p.derelictId);
+      const found = !!d && d.goneAt === null;
+      if (d && found) {
+        d.goneAt = t;
+        d.goneBy = 'salvaged';
+        deposit(state, sys, { metals: d.metals, rare: d.rare });
+      }
+      events.push({ time: t, type: 'salvage.finished', systemId: sys.id, metals: found ? d!.metals : 0, rare: found ? d!.rare : 0, found });
+      break;
+    }
     case 'travel':
       r.location = p.toBodyId;
       events.push({ time: t, type: 'travel.finished', bodyId: p.toBodyId });
@@ -273,6 +315,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
       state.drones.push({
         id: newId(state, 'd'),
         ownerId: r.id,
+        systemId: r.systemId,
         kind: id === 'generalDrone' ? 'general' : 'extractor',
         operationId: null,
         directive: 'moveWhenDepleted',
@@ -285,10 +328,39 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
     case 'sensors2': case 'sensors3': c.sensors += 1; break;
     case 'fabricator2': case 'fabricator3': c.fabricator += 1; break;
     case 'computer2': c.computer += 1; break;
+    case 'drive2': case 'drive3': c.drive += 1; break;
     case 'copyHull': r.copyStage = 1; break;
     case 'copySystems': r.copyStage = 2; break;
     case 'copyImprint': r.copyStage = 3; break;
   }
+}
+
+// ---------- interstellar ----------
+
+/** Arrival: unload the hold, bring drones aboard into the system, and compare old data with what is here. */
+function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimEvent[]): void {
+  const now = state.clock.simTimeMs;
+  const sys = system(state, toSystemId);
+  const old: StarKnowledge | null = knowledgeOf(state, r, toSystemId);
+  for (const d of state.drones) if (d.ownerId === r.id && d.operationId === null && d.systemId === r.transit?.fromSystemId) d.systemId = sys.id;
+  r.systemId = sys.id;
+  r.location = sys.bodies[0]!.id;
+  r.transit = null;
+  deposit(state, sys, r.hold);
+  r.hold = { metals: 0, volatiles: 0, rare: 0 };
+  const actual = snapshotAt(state, sys.id, now);
+  learn(state, r, sys.id, { level: 'visited', asOf: now, observedAt: now, data: actual });
+  const notes = old ? differences(old.data, actual) : [];
+  const gone = old?.data.derelict && !actual.derelict ? state.galaxy.derelicts.filter((d) => d.systemId === sys.id && d.goneBy === 'taken' && d.goneAt !== null && d.goneAt > old.asOf) : [];
+  if (gone.length) notes.push('someone left tool marks');
+  events.push({
+    time: now,
+    type: 'jump.finished',
+    systemId: sys.id,
+    ageYears: old ? (now - old.asOf) / YEAR_MS : null,
+    notes,
+    wrong: notes.length > 0,
+  });
 }
 
 // ---------- the clock ----------
@@ -301,13 +373,15 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
 export function advance(state: GameState, toSimMs: number): SimEvent[] {
   const events: SimEvent[] = [];
   for (let guard = 0; guard < 100_000; guard++) {
+    applyDueChanges(state);
     startQueued(state, events);
     assignPower(state, events);
     const running = state.jobs.filter((j) => j.status === 'running');
     const next = running.reduce((m, j) => Math.min(m, j.endsAt), Infinity);
     // A deposit running dry is also a boundary: rates change and directives may move drones.
     const dry = state.clock.simTimeMs + timeToDepletion(state);
-    const segEnd = Math.min(next, dry, toSimMs);
+    // So is a change in the galaxy's timeline (a belt stripped changes mining rates).
+    const segEnd = Math.min(next, dry, toSimMs, Math.max(state.clock.simTimeMs, nextChangeTime(state)));
     mine(state, segEnd - state.clock.simTimeMs, events);
     state.clock.simTimeMs = segEnd;
     if (segEnd >= toSimMs && next > toSimMs) break;

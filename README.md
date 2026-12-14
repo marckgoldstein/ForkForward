@@ -2,7 +2,9 @@
 
 A casual, mostly passive 4X about a self-replicating probe mind. This repo holds the POCs; each one isolates one system.
 
-**Current: POC 1, first probe** (clock, ship and idle loop). The design doc and POC 1 spec live in the project's Claude Doc.
+**Current: POC 2, exploration and the fog of time** (star map, light-delayed sky surveys, interstellar trips, a galaxy that changes). POC 1 (clock, ship and idle loop) is still playable: a new game offers either start. The design doc and POC specs live in the project's Claude Doc.
+
+Testing tool: every running job, including interstellar trips, has a **Skip** button that jumps the simulation to when it ends.
 
 ## Run
 
@@ -21,4 +23,5 @@ npm run build      # typecheck + production build
   - `sim.ts` `advance(state, toSimMs)` jumps between job completions; `catchUp(state, nowReal)` applies the offline rule
   - `commands.ts` `apply(state, command)` validates and applies player actions
   - `events.ts` what the simulation reports (for the digest, log and telemetry)
-- `src/main.ts` UI entry (placeholder until milestone 4).
+  - `galaxy.ts` POC 2: star generation, each system's seeded timeline, light-delayed knowledge, trip time and fuel
+- `src/ui/` screens (`app.ts`), narrator, digest and telemetry.
