@@ -393,6 +393,23 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   return events;
 }
 
+/** What an operation is mining right now, per real hour (only powered drones on deposits that remain). */
+export function operationRate(state: GameState, op: Operation): Record<Resource, number> {
+  const b = body(system(state, op.systemId), op.bodyId);
+  const rates = MINING_RATES[b.type];
+  const out: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+  for (const d of state.drones) {
+    if (d.operationId !== op.id || d.state !== 'mining') continue;
+    if (d.kind === 'general') {
+      out.metals += rates.general.metals;
+      out.volatiles += rates.general.volatiles;
+      if (b.scanLevel >= 2) out.rare += rates.general.rare;
+    } else if (b.scanLevel >= 2) out.rare += rates.extractorRare;
+  }
+  for (const res of RESOURCES) if (b.deposits[res] <= 0) out[res] = 0;
+  return out;
+}
+
 /** Real ms until the first deposit being mined runs out at current rates (Infinity if none). */
 function timeToDepletion(state: GameState): number {
   let best = Infinity;

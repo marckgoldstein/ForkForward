@@ -2,7 +2,7 @@ import { BUILDS, BuildId, COMPONENTS, DRIVE, Resource, SALVAGE_TIME, SCAN_TIME, 
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
-import { advance, cargoCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
+import { advance, cargoCap, operationRate, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
 import { GameState, HISTORY_LIMIT, SAVE_VERSION, StartKind, StarSystem, newGame } from '../sim/state';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
@@ -194,6 +194,20 @@ export class App {
     this.render();
   }
 
+  /** "+40M +30V +1.5R", leaving out zeros. */
+  private rateText(r: Record<Resource, number>): string {
+    return (['metals', 'volatiles', 'rare'] as Resource[]).filter((k) => r[k] > 0).map((k) => `+${Math.round(r[k] * 10) / 10}${k[0]!.toUpperCase()}`).join(' ');
+  }
+
+  private systemRate(): Record<Resource, number> {
+    const total: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+    for (const op of this.state.operations.filter((o) => o.systemId === this.state.replicants[0]!.systemId)) {
+      const r = operationRate(this.state, op);
+      for (const k of ['metals', 'volatiles', 'rare'] as Resource[]) total[k] += r[k];
+    }
+    return total;
+  }
+
   private toast(text: string, ok = true): void {
     this.ui.toast = { text, ok, at: this.now() };
   }
@@ -291,7 +305,7 @@ export class App {
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
     return `<header>
       <div><b>${esc(r.name.toUpperCase())}</b> · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
-      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}</div>
+      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>`}</div>
       <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('log', 'Log')}</nav>
     </header>`;
   }
@@ -415,15 +429,16 @@ export class App {
       const op = s.operations.find((o) => o.bodyId === b.id);
       const drones = op ? s.drones.filter((d) => d.operationId === op.id) : [];
       const opText = op ? `${drones.length}/${op.slots} drones, ${op.reactors ? `${op.reactors} reactor(s)` : r.location === b.id ? 'ship-powered' : 'no power'}` : '-';
+      const rateText = op ? this.rateText(operationRate(s, op)) || 'nothing' : '';
       const sel = this.ui.selectedBody === b.id;
       return `<tr class="${sel ? 'sel' : ''}" data-act="select" data-arg="${b.id}"><td>${r.location === b.id ? '*' : ' '} ${esc(b.name)}</td><td>${dist[b.distance]}</td>
-        <td>${['none', 'surface', 'deep'][b.scanLevel]}</td><td>${esc(known(b))}</td><td>${esc(opText)}</td></tr>`;
+        <td>${['none', 'surface', 'deep'][b.scanLevel]}</td><td>${esc(known(b))}</td><td>${esc(opText)}</td><td class="num">${esc(rateText)}</td></tr>`;
     });
     const der = presentDerelict(s, sys.id);
     const salvaging = s.jobs.some((j) => j.payload.kind === 'salvage');
     const derelict = der ? `<p class="goal">A derelict probe drifts here. ${salvaging ? 'Salvage under way.' : this.btn(`Salvage (${formatDuration(SALVAGE_TIME)})`, 'salvage')}</p>` : '';
     return `<h2>${esc(sys.name)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it</p>${derelict}
-      <table><tr><th>Body</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th></tr>${rows.join('')}</table>
+      <table><tr><th>Body</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th><th class="num">Mining per hour</th></tr>${rows.join('')}</table>
       ${this.bodyPanel()}${this.dronePanel()}`;
   }
 
