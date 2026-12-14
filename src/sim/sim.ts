@@ -16,6 +16,8 @@ import {
 } from './config';
 import { autoName, makeCopy, pov, reconcile, updateMemories } from './family';
 import { nameOf } from './names';
+import { deliverDue, maybeChatter, nextArrival, periodicReports, report, warn } from './messages';
+import { has, tech } from './research';
 import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
@@ -51,7 +53,7 @@ export function maxDrones(r: Replicant): number {
 }
 /** How many drones on a directive the Computer core can run. */
 export function autonomyCap(r: Replicant): number {
-  return COMPONENTS.computer.autonomyCap.at(r.components.computer - 1) ?? 0;
+  return (COMPONENTS.computer.autonomyCap.at(r.components.computer - 1) ?? 0) + ((r.techs ?? []).includes('autonomyKernel') ? 3 : 0);
 }
 /** Drones on a directive (autonomous) and hand-steered drones, for a replicant. */
 export function autoCount(state: GameState, r: Replicant): number {
@@ -83,7 +85,7 @@ export function droneDraw(d: Drone): number {
 export function jobDraw(job: Job): number {
   if (job.status !== 'running') return 0;
   if (job.payload.kind === 'build') return POWER_DRAW.fabricator;
-  if (job.payload.kind === 'scan' || job.payload.kind === 'survey' || job.payload.kind === 'salvage') return POWER_DRAW.scan;
+  if (job.payload.kind === 'scan' || job.payload.kind === 'survey' || job.payload.kind === 'salvage' || job.payload.kind === 'research') return POWER_DRAW.scan;
   return 0;
 }
 export function newId(state: GameState, prefix: string): string {
@@ -168,8 +170,9 @@ export function operationRate(state: GameState, op: Operation): Record<Resource,
   for (const d of state.drones) {
     if (d.operationId !== op.id || d.state !== 'mining') continue;
     if (d.kind === 'general') {
+      const cryo = (b.type === 'icy' || b.type === 'gas') && state.replicants.some((x) => x.id === d.ownerId && (x.techs ?? []).includes('cryoVolatiles')) ? 1.5 : 1;
       out.metals += rates.general.metals;
-      out.volatiles += rates.general.volatiles;
+      out.volatiles += rates.general.volatiles * cryo;
       if (b.scanLevel >= 2) out.rare += rates.general.rare;
     } else if (b.scanLevel >= 2) out.rare += rates.extractorRare;
   }
@@ -278,7 +281,12 @@ function collectAndDeliver(state: GameState, events: SimEvent[]): void {
     const sys = system(state, op.systemId);
     const ships = state.replicants.filter((r) => !r.transit && r.systemId === op.systemId && r.location);
     if (!ships.length) {
-      if (!op.waiting) { op.waiting = true; events.push({ time: state.clock.simTimeMs, type: 'store.full', operationId: op.id }); }
+      if (!op.waiting) {
+        op.waiting = true;
+        events.push({ time: state.clock.simTimeMs, type: 'store.full', operationId: op.id });
+        const owner = state.replicants.find((r) => state.drones.some((d) => d.operationId === op.id && d.ownerId === r.id));
+        if (owner) warn(state, owner, op.systemId, `The ${nameOf(state, op.bodyId, owner.id)} operation's store is full and nobody is there to collect it. Mining there has stopped.`);
+      }
       continue;
     }
     if (state.drones.some((d) => d.operationId === op.id && d.state === 'delivering')) continue;
@@ -348,9 +356,9 @@ function startQueued(state: GameState, events: SimEvent[]): void {
       const kind = job.payload.kind;
       const busy = mine.some((j) => j.status === 'running' && j.payload.kind === kind);
       if (busy && kind !== 'droneTravel' && kind !== 'deliver') continue;
-      const draw = kind === 'build' ? POWER_DRAW.fabricator : kind === 'scan' || kind === 'survey' || kind === 'salvage' ? POWER_DRAW.scan : 0;
+      const draw = kind === 'build' ? POWER_DRAW.fabricator : kind === 'scan' || kind === 'survey' || kind === 'salvage' || kind === 'research' ? POWER_DRAW.scan : 0;
       if (draw > shipSpare(state, r)) continue;
-      const duration = kind === 'build' ? job.durationMs / fabricatorSpeed(r) : job.durationMs;
+      const duration = kind === 'build' ? (job.durationMs / fabricatorSpeed(r)) * (has(r, 'precisionFab') ? 0.8 : 1) : job.durationMs;
       job.status = 'running';
       job.startsAt = state.clock.simTimeMs;
       job.endsAt = state.clock.simTimeMs + duration;
@@ -372,6 +380,17 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
     case 'survey': {
       const res = skySurvey(state, r);
       events.push({ time: t, type: 'survey.finished', replicantId: r.id, ...res });
+      for (const c of res.changes) warn(state, r, c.systemId, `New light from ${nameOf(state, c.systemId, r.id)} (${c.ageYears.toFixed(1)} years old): ${c.notes.join(', ')}.`, 'unknown activity in that system');
+      break;
+    }
+    case 'research':
+    case 'reconcileTech': {
+      if (!r.techs.includes(p.techId)) r.techs.push(p.techId);
+      r.shared = r.shared.filter((x) => x !== p.techId);
+      events.push({ time: t, type: 'research.finished', replicantId: r.id, techId: p.techId, how: p.kind === 'research' ? 'research' : 'reconcile' });
+      if (state.goals) { if (p.kind === 'research') state.goals.researched = true; else state.goals.reconciledShared = true; }
+      report(state, r, `Learned ${tech(p.techId).name}`);
+      maybeChatter(state, r, 0.15);
       break;
     }
     case 'reconcile': {
@@ -387,7 +406,9 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
       if (d && found) {
         d.goneAt = t;
         d.goneBy = 'salvaged';
-        deposit(state, sys, { metals: d.metals, rare: d.rare });
+        const bonus = has(r, 'debrisSweeper') ? 1.25 : 1;
+        deposit(state, sys, { metals: Math.round(d.metals * bonus), rare: Math.round(d.rare * bonus) });
+        boostResearch(state, r, events);
       }
       events.push({ time: t, type: 'salvage.finished', replicantId: r.id, systemId: sys.id, metals: found ? d!.metals : 0, rare: found ? d!.rare : 0, found });
       break;
@@ -398,6 +419,7 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
       break;
     case 'scan':
       body(sys, p.bodyId).scanLevel = Math.max(body(sys, p.bodyId).scanLevel, p.level) as 0 | 1 | 2;
+      if (p.level === 2 && body(sys, p.bodyId).type === 'dwarf') boostResearch(state, r, events);
       events.push({ time: t, type: 'scan.finished', replicantId: r.id, bodyId: p.bodyId, level: p.level });
       break;
     case 'droneTravel': {
@@ -415,9 +437,19 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
       if (p.buildId === 'copyImprint') {
         const child = makeCopy(state, r);
         events.push({ time: t, type: 'copy.finished', replicantId: r.id, childId: child.id });
+        report(state, r, `A new copy, ${child.name}, is online`);
       }
       break;
   }
+}
+
+/** A discovery halves the remaining time of the research this copy is running. */
+function boostResearch(state: GameState, r: Replicant, events: SimEvent[]): void {
+  const j = state.jobs.find((x) => x.ownerId === r.id && x.status === 'running' && x.payload.kind === 'research');
+  if (!j || j.payload.kind !== 'research') return;
+  const now = state.clock.simTimeMs;
+  j.endsAt = now + (j.endsAt - now) / 2;
+  events.push({ time: now, type: 'research.boost', replicantId: r.id, techId: j.payload.techId });
 }
 
 function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bodyId: string | null, operationId: string | null): void {
@@ -495,6 +527,9 @@ function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimE
   const actual = snapshotAt(state, sys.id, now);
   learn(state, r, sys.id, { level: 'visited', asOf: now, observedAt: now, data: actual });
   const notes = old ? differences(old.data, actual, (id) => nameOf(state, id, r.id)) : [];
+  if (notes.length) warn(state, r, sys.id, `Arrived at ${nameOf(state, sys.id, r.id)} and found it changed: ${notes.join(', ')}.`, 'another probe working this system');
+  report(state, r, `Arrived at ${nameOf(state, sys.id, r.id)}`);
+  maybeChatter(state, r, 0.2);
   // Copies you are not inhabiting give things their own names.
   if (r.id !== state.pov) events.push(...autoName(state, r, sys.id, 0.25, 0.6));
   const gone = old?.data.derelict && !actual.derelict ? state.galaxy.derelicts.filter((d) => d.systemId === sys.id && d.goneBy === 'taken' && d.goneAt !== null && d.goneAt > old.asOf) : [];
@@ -521,6 +556,8 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   const events: SimEvent[] = [];
   for (let guard = 0; guard < 100_000; guard++) {
     applyDueChanges(state);
+    deliverDue(state, events);
+    const reportDue = periodicReports(state);
     collectAndDeliver(state, events);
     startQueued(state, events);
     assignPower(state, events);
@@ -529,7 +566,8 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
     // A deposit running dry is also a boundary: rates change and directives may move drones.
     const dry = state.clock.simTimeMs + timeToDepletion(state);
     // So is a change in the galaxy's timeline (a belt stripped changes mining rates).
-    const segEnd = Math.min(next, dry, toSimMs, Math.max(state.clock.simTimeMs, nextChangeTime(state)));
+    const msgNext = Math.max(state.clock.simTimeMs, Math.min(nextArrival(state), reportDue));
+    const segEnd = Math.min(next, dry, toSimMs, Math.max(state.clock.simTimeMs, nextChangeTime(state)), msgNext);
     mine(state, segEnd - state.clock.simTimeMs, events);
     state.clock.simTimeMs = segEnd;
     if (segEnd >= toSimMs && next > toSimMs) break;

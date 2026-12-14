@@ -2,8 +2,10 @@ import { BUILDS, BuildId, Cost, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIM
 import { nameOf } from './names';
 import { CopySpec, copySpecExtra, copySpecProblem, rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
-import { Distance, DroneDirective, GameState, JobPayload } from './state';
-import { RESOURCES, autoCount, autonomyCap, body, cargoCap, manualCount, maxDrones, newId, replicant, returnCargo, system } from './sim';
+import { Distance, DroneDirective, GameState, JobPayload, ReportLevel, RequestKind } from './state';
+import { RECONCILE_TECH_MS, RESEARCH, TECHS, TechId, has, prereqMet, tech } from './research';
+import { requestText, send } from './messages';
+import { RESOURCES, autoCount, autonomyCap, body, cargoCap, manualCount, maxDrones, newId, replicant, returnCargo, system, systemCap } from './sim';
 
 export type Command =
   | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string; spec?: CopySpec }
@@ -15,7 +17,13 @@ export type Command =
   | { type: 'salvage'; replicantId: string }
   | { type: 'jump'; replicantId: string; systemId: string }
   | { type: 'rename'; replicantId: string; targetId: string; name: string }
-  | { type: 'reconcile'; replicantId: string; withId: string };
+  | { type: 'reconcile'; replicantId: string; withId: string }
+  | { type: 'research'; replicantId: string; techId: TechId }
+  | { type: 'reconcileTech'; replicantId: string; techId: TechId }
+  | { type: 'sendMessage'; replicantId: string; to: string; kind: RequestKind | 'share'; systemId?: string; techId?: TechId; techs?: TechId[]; note?: string }
+  | { type: 'setReportLevel'; replicantId: string; level: ReportLevel }
+  | { type: 'markRead'; messageIds: string[] }
+  | { type: 'setStock'; replicantId: string; amounts: Record<Resource, number> };
 
 export type Result = { ok: true } | { ok: false; error: string };
 
@@ -46,7 +54,8 @@ function queueJob(state: GameState, ownerId: string, durationMs: number, payload
 
 /** Validate and apply a player command at the current sim time. Costs are paid when a build is queued. */
 export function apply(state: GameState, cmd: Command): Result {
-  if ('replicantId' in cmd && replicant(state, cmd.replicantId).transit) return fail('The ship is between stars');
+  const anywhere = cmd.type === 'sendMessage' || cmd.type === 'setReportLevel' || cmd.type === 'setStock';
+  if (!anywhere && 'replicantId' in cmd && replicant(state, cmd.replicantId).transit) return fail('The ship is between stars');
   switch (cmd.type) {
     case 'survey': {
       const r = replicant(state, cmd.replicantId);
@@ -59,7 +68,7 @@ export function apply(state: GameState, cmd: Command): Result {
       const d = presentDerelict(state, r.systemId);
       if (!d) return fail('No derelict here');
       if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'salvage')) return fail('Already salvaging');
-      queueJob(state, r.id, SALVAGE_TIME, { kind: 'salvage', derelictId: d.id });
+      queueJob(state, r.id, has(r, 'debrisSweeper') ? SALVAGE_TIME / 2 : SALVAGE_TIME, { kind: 'salvage', derelictId: d.id });
       return { ok: true };
     }
     case 'jump': {
@@ -70,7 +79,7 @@ export function apply(state: GameState, cmd: Command): Result {
       const from = system(state, r.systemId);
       const to = system(state, cmd.systemId);
       const ly = distanceLy(from, to);
-      const fuel = fuelFor(ly);
+      const fuel = fuelFor(ly, r);
       if (from.stockpile.volatiles < fuel) return fail(`Needs ${fuel} volatiles for fuel`);
       const now = state.clock.simTimeMs;
       from.stockpile.volatiles -= fuel;
@@ -144,6 +153,7 @@ export function apply(state: GameState, cmd: Command): Result {
         cost = Object.fromEntries(RESOURCES.map((res) => [res, ((def.cost as Cost)[res] ?? 0) + extra.cost[res]])) as Cost;
         timeMs += extra.timeMs;
       }
+      if (COPY_STAGE[cmd.buildId] && has(r, 'efficientReplication')) cost = Object.fromEntries(RESOURCES.map((res) => [res, Math.round((cost[res] ?? 0) * 0.7)])) as Cost;
       if (!canAfford(sys.stockpile, cost)) return fail('Not enough resources');
       for (const res of RESOURCES) sys.stockpile[res] -= cost[res] ?? 0;
       if (cmd.buildId === 'copySystems') r.copySpec = cmd.spec ? { ...cmd.spec } : undefined;
@@ -154,6 +164,7 @@ export function apply(state: GameState, cmd: Command): Result {
       const r = replicant(state, cmd.replicantId);
       const b = body(system(state, r.systemId), cmd.bodyId);
       if (cmd.level === 2 && r.components.sensors < 2) return fail('Deep scans need Sensors level 2');
+      if (cmd.level === 2 && b.type !== 'belt' && b.type !== 'dwarf' && !has(r, 'spectroscopy')) return fail('Deep scans of this body type need Spectroscopy');
       if (r.location !== b.id && r.components.sensors < 3) return fail('The ship must be orbiting that body');
       if (b.scanLevel >= cmd.level) return fail('Already scanned');
       if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'scan')) return fail('A scan is already queued');
@@ -187,6 +198,62 @@ export function apply(state: GameState, cmd: Command): Result {
       if (o.transit || o.systemId !== r.systemId) return fail(`${o.name} must be in this system`);
       if (state.jobs.some((j) => j.payload.kind === 'reconcile' && (j.ownerId === r.id || j.ownerId === o.id))) return fail('A Reconcile is already running');
       queueJob(state, r.id, RECONCILE_TIME, { kind: 'reconcile', withId: o.id });
+      return { ok: true };
+    }
+    case 'research': {
+      const r = replicant(state, cmd.replicantId);
+      const t = TECHS.find((x) => x.id === cmd.techId);
+      if (!t) return fail('No such tech');
+      if (has(r, t.id)) return fail('Already known');
+      if (!prereqMet(r, t.id)) return fail('Needs the previous tech in this branch first');
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'research')) return fail('Already researching; one at a time');
+      const sys = system(state, r.systemId);
+      const cost = RESEARCH.rare[t.tier - 1]!;
+      if (sys.stockpile.rare < cost) return fail(`Needs ${cost} rare`);
+      sys.stockpile.rare -= cost;
+      queueJob(state, r.id, RESEARCH.timeMs[t.tier - 1]!, { kind: 'research', techId: t.id });
+      return { ok: true };
+    }
+    case 'reconcileTech': {
+      const r = replicant(state, cmd.replicantId);
+      if (!r.shared.includes(cmd.techId)) return fail('That tech has not been shared with you');
+      if (!prereqMet(r, cmd.techId)) return fail('Reconcile the previous tech in this branch first');
+      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'reconcileTech' && j.payload.techId === cmd.techId)) return fail('Already reconciling it');
+      queueJob(state, r.id, RECONCILE_TECH_MS, { kind: 'reconcileTech', techId: cmd.techId });
+      return { ok: true };
+    }
+    case 'sendMessage': {
+      const r = replicant(state, cmd.replicantId);
+      if (cmd.to === r.id || !state.replicants.some((x) => x.id === cmd.to)) return fail('Pick another copy');
+      if (cmd.kind === 'share') {
+        const techs = (cmd.techs ?? []).filter((t) => has(r, t));
+        if (!techs.length) return fail('Pick at least one tech you know');
+        const to = replicant(state, cmd.to);
+        if (state.goals && (to.transit || to.systemId !== r.systemId)) state.goals.sharedAbroad = true;
+        send(state, r, cmd.to, 'research', `Research package: ${techs.map((t) => tech(t).name).join(', ')}`, `Here is what I know about ${techs.map((t) => tech(t).name).join(', ')}. Reconcile it when you can.${cmd.note ? ` ${cmd.note}` : ''}`, { techs });
+        return { ok: true };
+      }
+      if ((cmd.kind === 'research' || cmd.kind === 'sendTech') && !cmd.techId) return fail('Pick a tech');
+      if (cmd.kind === 'come' && !cmd.systemId) return fail('Pick a star');
+      const { subject, text } = requestText(state, r, cmd.kind, cmd.systemId, cmd.techId, cmd.note);
+      send(state, r, cmd.to, cmd.kind === 'note' ? 'chatter' : 'request', subject, text, { request: { kind: cmd.kind, systemId: cmd.systemId, techId: cmd.techId } });
+      return { ok: true };
+    }
+    case 'setReportLevel': {
+      replicant(state, cmd.replicantId).reportLevel = cmd.level;
+      return { ok: true };
+    }
+    case 'markRead': {
+      for (const m of state.messages) if (cmd.messageIds.includes(m.id)) m.read = true;
+      return { ok: true };
+    }
+    case 'setStock': {
+      // Admin testing tool (removed in the full game): set the stockpile here, or the hold in transit.
+      const r = replicant(state, cmd.replicantId);
+      const cap = r.transit ? cargoCap(r) : systemCap(state, system(state, r.systemId));
+      const target = r.transit ? r.hold : system(state, r.systemId).stockpile;
+      for (const res of RESOURCES) target[res] = Math.max(0, Math.min(cap, Math.round(cmd.amounts[res] ?? target[res])));
+      state.cheatsUsed = true;
       return { ok: true };
     }
     case 'setDirective': {

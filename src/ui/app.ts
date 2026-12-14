@@ -794,7 +794,7 @@ export class App {
     }
     if (!here) {
       const t = tripTimeMs(r, ly);
-      const fuel = fuelFor(ly);
+      const fuel = fuelFor(ly, r);
       const stock = r.transit ? 0 : this.here().stockpile.volatiles;
       if (r.components.drive < 2) lines.push(`<p class="quiet">Interstellar travel needs Drive 2 (Ship screen).</p>${this.btn('Travel: needs Drive 2', 'jump', sys.id, true)}`);
       else {

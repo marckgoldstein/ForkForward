@@ -145,4 +145,4 @@ export const UPGRADE_CHAIN = {
 export const COPY_UPGRADE_FACTOR = 0.25;
 
 /** An info Reconcile between two copies in the same system: they swap star data, copy sightings and names. */
-export const RECONCILE_TIME = 10 * MIN;
+export const RECONCILE_TIME = 1; // instant (Marck: "instant for names"); techs it passes still need their own Reconcile

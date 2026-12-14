@@ -2,6 +2,7 @@ import { BuildId, COPY_UPGRADE_FACTOR, Cost, Resource, UPGRADE_CHAIN, BUILDS } f
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
 import { NAME_POOLS, nameOf } from './names';
+import type { TechId } from './research';
 import { learn } from './galaxy';
 import type { Components, Drone, GameState, Replicant } from './state';
 
@@ -74,14 +75,14 @@ export function copySpecProblem(parent: Replicant, spec: CopySpec): string | nul
 }
 
 /** What one replicant remembers of another: where and what it was doing when they last shared a system. */
-export interface CopyMemory { systemId: string; bodyId: string | null; doing: string; asOf: number }
+export interface CopyMemory { systemId: string; bodyId: string | null; doing: string; asOf: number; techs?: TechId[] }
 
 /** The replicant the player is currently inhabiting. */
 export function pov(state: GameState): Replicant {
   return state.replicants.find((r) => r.id === state.pov) ?? state.replicants[0]!;
 }
 
-function roll(state: GameState): number {
+export function roll(state: GameState): number {
   const [v, n] = nextRandom(state.rngState);
   state.rngState = n;
   return v;
@@ -151,6 +152,9 @@ export function makeCopy(state: GameState, parent: Replicant): Replicant {
     name: nick.name,
     interest: nick.interest,
     names: structuredClone(parent.names),
+    techs: [...(parent.techs ?? [])],
+    shared: [],
+    reportLevel: parent.reportLevel ?? 'important',
     systemId: parent.systemId,
     location: parent.location,
     components: { ...(parent.copySpec ?? COPY_BASE) },
@@ -268,5 +272,46 @@ export function reconcile(state: GameState, a: Replicant, b: Replicant): { names
   mergeStars(b, a);
   mergeMemory(a, b);
   mergeMemory(b, a);
+  // Techs pass as Shared: each still needs its own short Reconcile.
+  for (const [to, from] of [[a, b], [b, a]] as const) {
+    for (const t of from.techs ?? []) if (!to.techs.includes(t) && !to.shared.includes(t)) to.shared.push(t);
+  }
   return { names, stars, theirNames };
+}
+
+/**
+ * POC 4 start: the developed home plus two more copies already at two other stars,
+ * one 4 to 6 ly out and one 8 to 12 ly out, so messages and research matter at once.
+ */
+export function setupPoc4(state: GameState, starter: Record<Resource, number>): void {
+  const home = state.systems[0]!;
+  const r1 = state.replicants[0]!;
+  const near = pickStar(state, 4, 6, 5, []);
+  const far = pickStar(state, 8, 12, 10, [near.id]);
+  for (const target of [near, far]) {
+    const child = makeCopy(state, r1);
+    child.components = { ...r1.components };
+    child.systemId = target.id;
+    child.location = target.bodies[0]!.id;
+    for (const d of state.drones) if (d.ownerId === child.id) d.systemId = target.id;
+    target.stockpile = { ...starter };
+    target.storageCap = 1500;
+    const now = state.clock.simTimeMs;
+    for (const b of target.bodies) b.scanLevel = 1;
+    learn(state, child, target.id, { level: 'visited', asOf: now, observedAt: now, data: { starType: target.starType, bodyCount: target.bodies.length, derelict: false, stripped: [], scorched: [] } });
+  }
+  // Everyone starts knowing where everyone else is (as of the start).
+  for (const a of state.replicants) for (const b of state.replicants) {
+    if (a !== b) a.memory[b.id] = { systemId: b.systemId, bodyId: b.location, doing: 'settling in', asOf: state.clock.simTimeMs, techs: [] };
+  }
+  void home;
+}
+
+function pickStar(state: GameState, min: number, max: number, ideal: number, exclude: string[]) {
+  const home = state.systems[0]!;
+  const candidates = state.systems.slice(1).filter((s) => !exclude.includes(s.id));
+  const dist = (s: { x: number; y: number }) => Math.hypot(s.x - home.x, s.y - home.y);
+  const inRange = candidates.filter((s) => dist(s) >= min && dist(s) <= max);
+  const pool = inRange.length ? inRange : candidates;
+  return pool.sort((a, b) => Math.abs(dist(a) - ideal) - Math.abs(dist(b) - ideal))[0]!;
 }

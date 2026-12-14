@@ -206,6 +206,11 @@ export function applyDueChanges(state: GameState): void {
       case 'flare': {
         const b = sys.bodies.find((x) => x.id === c.bodyId)!;
         b.scorchedAt = c.time;
+        // A flare burns what an operation there has stored, unless a drone owner there has Flare shielding.
+        for (const op of state.operations.filter((o) => o.bodyId === b.id)) {
+          const shielded = state.drones.some((d) => d.operationId === op.id && state.replicants.some((r) => r.id === d.ownerId && (r.techs ?? []).includes('flareShielding')));
+          if (!shielded) op.store = { metals: 0, volatiles: 0, rare: 0 };
+        }
         break;
       }
     }
@@ -261,7 +266,7 @@ export function differences(old: StarSnapshot, now: StarSnapshot, nameOf: (id: s
 }
 
 export function surveyRange(r: Replicant): number {
-  return SURVEY.rangeLy[r.components.sensors - 1] ?? SURVEY.rangeLy[0];
+  return (SURVEY.rangeLy[r.components.sensors - 1] ?? SURVEY.rangeLy[0]) + ((r.techs ?? []).includes('longBaseline') ? 6 : 0);
 }
 
 /** Observe every star in sensor range from the replicant's current system, as it was when its light left. */
@@ -287,12 +292,12 @@ export function skySurvey(state: GameState, r: Replicant): { observed: number; c
 }
 
 export function tripTimeMs(r: Replicant, ly: number): number {
-  const speed = DRIVE.speedC[r.components.drive - 1] ?? 0;
+  const speed = (DRIVE.speedC[r.components.drive - 1] ?? 0) * ((r.techs ?? []).includes('tenGDrive') ? 1.5 : 1);
   return speed > 0 ? (ly / speed) * YEAR_MS : Infinity;
 }
 
-export function fuelFor(ly: number): number {
-  return Math.ceil(ly * DRIVE.fuelPerLy);
+export function fuelFor(ly: number, r?: Replicant): number {
+  return Math.ceil(ly * DRIVE.fuelPerLy * (r && (r.techs ?? []).includes('efficientDrive') ? 0.7 : 1));
 }
 
 /** Where the ship is on the map now (interpolated while in transit). */

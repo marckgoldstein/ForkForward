@@ -1,11 +1,12 @@
 import { BodyType, BuildId, COMPONENTS, POC2_START, POC3_START, Resource, START } from './config';
-import { CopyMemory, DEFAULT_FAMILY } from './family';
+import { CopyMemory, DEFAULT_FAMILY, setupPoc4 } from './family';
 import { bodyClass, defaultBodyNames } from './names';
 import { applyDueChanges, generateGalaxy, skySurvey, StarKnowledge, Derelict, GalaxyChange, StarType } from './galaxy';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
+import type { TechId } from './research';
 
-export const SAVE_VERSION = 5;
+export const SAVE_VERSION = 6;
 export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
@@ -82,6 +83,36 @@ export interface Replicant {
   names: Record<string, GivenName>;
   /** The original's interest this copy's nickname came from (themes the names it gives). */
   interest: string;
+  /** POC 4: techs this copy knows, and shared techs waiting for a Reconcile. */
+  techs: TechId[];
+  shared: TechId[];
+  /** Which events this copy reports to the others automatically. */
+  reportLevel: ReportLevel;
+  lastReportAt?: number;
+}
+
+export type ReportLevel = 'all' | 'important' | 'off';
+export type MessageType = 'report' | 'request' | 'research' | 'warning' | 'chatter';
+export type RequestKind = 'come' | 'research' | 'sendTech' | 'note';
+export interface Message {
+  id: string;
+  from: string;
+  to: string;
+  type: MessageType;
+  sentAt: number;
+  /** Where the light left from (the sender's position when it was sent). */
+  origin: { x: number; y: number };
+  /** When the light front reaches the recipient (re-solved while the recipient moves). */
+  arriveAt: number;
+  deliveredAt?: number;
+  read?: boolean;
+  subject: string;
+  text: string;
+  /** Report contents, request details, shared techs, warning star. */
+  report?: { systemId: string; bodyId: string | null; doing: string; techs: TechId[]; knowledge: Record<string, StarKnowledge>; names: Record<string, GivenName> };
+  request?: { kind: RequestKind; systemId?: string; techId?: TechId };
+  techs?: TechId[];
+  systemId?: string;
 }
 
 export interface Operation {
@@ -120,6 +151,8 @@ export type JobPayload =
   | { kind: 'salvage'; derelictId: string }
   | { kind: 'jump'; fromSystemId: string; toSystemId: string }
   | { kind: 'reconcile'; withId: string }
+  | { kind: 'research'; techId: TechId }
+  | { kind: 'reconcileTech'; techId: TechId }
   | { kind: 'deliver'; droneId: string; operationId: string; leg: 'out' | 'back'; cargo: Record<Resource, number> };
 
 export interface Job {
@@ -134,7 +167,7 @@ export interface Job {
   payload: JobPayload;
 }
 
-export type StartKind = 'poc1' | 'poc2' | 'poc3';
+export type StartKind = 'poc1' | 'poc2' | 'poc3' | 'poc4';
 export interface Family { originalName: string; interests: string[] }
 
 export interface GameState {
@@ -148,7 +181,13 @@ export interface GameState {
   seed: number;
   rngState: number;
   clock: { startedAtReal: number; simTimeMs: number; lastSeenReal: number };
-  settings: { directivesOn: boolean; framejackingOn: boolean; needsFlagsOn?: boolean };
+  settings: { directivesOn: boolean; framejackingOn: boolean; needsFlagsOn?: boolean; animations?: boolean; instantMessages?: boolean; adminTools?: boolean };
+  /** POC 4: every message sent, in flight or delivered (delivered ones are pruned). */
+  messages: Message[];
+  /** Set once the admin resource cheat sheet was used (to tell test runs from pacing runs). */
+  cheatsUsed?: boolean;
+  /** POC 4 goal steps reached. */
+  goals?: { researched?: boolean; sharedAbroad?: boolean; reconciledShared?: boolean; actedOnMessage?: boolean };
   replicants: Replicant[];
   systems: StarSystem[];
   operations: Operation[];
@@ -251,6 +290,9 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
         memory: {},
         names: {},
         interest: family.interests[0] ?? 'astronomy',
+        techs: [],
+        shared: [],
+        reportLevel: 'important',
       },
     ],
     systems: [home, ...galaxy.systems],
@@ -263,16 +305,22 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
     history: [],
     log: [],
     telemetry: [],
+    messages: [],
     galaxy: { derelicts: galaxy.derelicts, changes: galaxy.changes, next: 0 },
     knowledge: { r1: {} },
   };
   // History before the game starts: apply every change dated at or before time 0.
   applyDueChanges(state);
-  if (start === 'poc2' || start === 'poc3') developHome(state);
-  if (start === 'poc3') {
+  if (start === 'poc2' || start === 'poc3' || start === 'poc4') developHome(state);
+  if (start === 'poc3' || start === 'poc4') {
     // POC 3: ready to copy right away, and able to send the copy somewhere.
     state.systems[0]!.stockpile = { ...POC3_START.stock };
     state.replicants[0]!.components.drive = 2;
+  }
+  if (start === 'poc4') {
+    setupPoc4(state, { metals: 600, volatiles: 400, rare: 60 });
+    state.settings.needsFlagsOn = false; // messages carry that news now (decision 8)
+    state.goals = {};
   }
   return state;
 }
@@ -301,6 +349,12 @@ export function migrate(s: GameState): GameState | null {
     // Operations now hold what they mine until it is collected.
     for (const op of s.operations) op.store ??= { metals: 0, volatiles: 0, rare: 0 };
     s.version = 5;
+  }
+  if (s.version === 5) {
+    // POC 4: messages and per-copy research.
+    s.messages ??= [];
+    for (const r of s.replicants) { r.techs ??= []; r.shared ??= []; r.reportLevel ??= 'important'; }
+    s.version = 6;
   }
   return s.version === SAVE_VERSION ? s : null;
 }

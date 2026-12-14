@@ -99,7 +99,7 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       const ly = distanceLy(here, sys);
       const t = tripTimeMs(r, ly);
       tip = `Travel to ${nameOf(state, sys.id)}, ${ly.toFixed(1)} ly away.` + (r.components.drive < 2 ? ' Needs Drive 2.' :
-        ` Takes ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years). Fuel: ${fuelFor(ly)} volatiles, paid when you leave. The ship carries up to ${cargoCap(r)} of each resource from this stockpile, plus idle drones. Drones at operations stay behind; operations without a standalone reactor stop. All other jobs must be finished first.`);
+        ` Takes ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years). Fuel: ${fuelFor(ly, r)} volatiles, paid when you leave. The ship carries up to ${cargoCap(r)} of each resource from this stockpile, plus idle drones. Drones at operations stay behind; operations without a standalone reactor stop. All other jobs must be finished first.`);
       break;
     }
     case 'star': case 'select-star': {
