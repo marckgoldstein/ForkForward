@@ -1,8 +1,8 @@
-import { BUILDS, BuildId, COMPONENTS, DRIVE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
+import { AUTO_RATE, BUILDS, BuildId, COMPONENTS, DRIVE, OP_STORE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
-import { advance, cargoCap, operationRate, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
+import { advance, autoCount, autonomyCap, cargoCap, manualCount, operationRate, runningOnAuto, storeTotal, supervised, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
 import { Components, GameState, Replicant, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
 import { COPY_BASE, INTERESTS, copySpecExtra, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
@@ -173,7 +173,7 @@ export class App {
         this.save();
         break;
       }
-      case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b as 'keepMining' | 'moveWhenDepleted' });
+      case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b === 'none' ? null : (b as 'keepMining' | 'moveWhenDepleted') });
       case 'setting': {
         const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn';
         this.state.settings[key] = !this.state.settings[key];
@@ -350,7 +350,7 @@ export class App {
       case 'assignDrone': return cmd.operationId === null ? `Drone ${cmd.droneId} unassigned. It will ride along on the next interstellar trip.` : `Drone ${cmd.droneId} flying to ${bodyName(s, s.operations.find((o) => o.id === cmd.operationId)?.bodyId)}.`;
       case 'rename': return cmd.name.trim() ? `Renamed to "${cmd.name.trim().slice(0, 32)}". Other copies keep the old name until you Reconcile with them.` : 'Name cleared. Back to the catalog designation.';
       case 'reconcile': return `Reconcile with ${s.replicants.find((x) => x.id === cmd.withId)?.name} ${timing('reconcile')}.`;
-      case 'setDirective': return `Drone ${cmd.droneId} will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
+      case 'setDirective': return cmd.directive === null ? `Drone ${cmd.droneId} is now hand-steered: it mines only while a ship orbits its body.` : `Drone ${cmd.droneId} is on a directive: it works on its own and will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
     }
   }
 
@@ -424,7 +424,7 @@ export class App {
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
     return `<header>
       <div><b style="color:${r.color}">● ${esc(r.name.toUpperCase())}</b>${s.replicants.length > 1 ? ` <span class="quiet">(copy ${s.replicants.indexOf(r) + 1} of ${s.replicants.length})</span>` : ''} · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
-      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>`}</div>
+      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>${runningOnAuto(s, r.systemId).length ? ` <span class="warn">· ${runningOnAuto(s, r.systemId).length} on auto rate (${Math.round(AUTO_RATE * 100)}%)</span>` : ''}`}</div>
       <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${tab('log', 'Log')}</nav>
     </header>`;
   }
@@ -449,6 +449,7 @@ export class App {
         p.kind === 'jump' ? `Drive · interstellar trip to ${systemName(s, p.toSystemId)}` :
         p.kind === 'survey' ? 'Sensors · sky survey' :
         p.kind === 'salvage' ? 'Salvage · stripping the derelict' :
+        p.kind === 'deliver' ? `Drone ${p.droneId} · ${p.leg === 'out' ? 'delivering from' : 'returning to'} ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}` :
         p.kind === 'reconcile' ? `Comms · Reconcile with ${s.replicants.find((x) => x.id === p.withId)?.name ?? '?'}` :
         `Drone ${p.droneId} · flying to ${bodyName(s, s.operations.find((o) => o.id === p.operationId)?.bodyId)}`;
       const when = j.status === 'running' ? this.remaining(j.endsAt) : p.kind === 'build' ? `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))})` : 'waiting';
@@ -538,7 +539,7 @@ export class App {
       ${row('Fabricator', c.fabricator, `${fabricatorSpeed(r)}x build speed`, pick(c.fabricator, ['fabricator2', 'fabricator3'] as BuildId[]), c.fabricator === 1 ? '1.5x, unlocks the copy' : '2x')}
       ${row('Sensors', c.sensors, ['surface scans', 'deep scans', 'scan anywhere'][c.sensors - 1]!, pick(c.sensors, ['sensors2', 'sensors3'] as BuildId[]), c.sensors === 1 ? 'deep scans (rare)' : 'scan from anywhere')}
       ${row('Cargo hold', c.cargo, `${cargoCap(r)} each`, pick(c.cargo, ['cargo2', 'cargo3'] as BuildId[]), `${[1500, 4000][c.cargo - 1]} each`)}
-      ${row('Computer core', c.computer, `framejack cap ${[4, 8][c.computer - 1]}`, pick(c.computer, ['computer2'] as BuildId[]), 'cap 8')}
+      ${row('Computer core', c.computer, `${autonomyCap(r)} autonomous drones, framejack cap ${[4, 8, 12][c.computer - 1]}`, pick(c.computer, ['computer2', 'computer3'] as BuildId[]), `${[10, 15][c.computer - 1]} autonomous drones`)}
       ${row('Drive', c.drive, c.drive === 1 ? 'in-system only' : `interstellar, ${DRIVE.speedC[c.drive - 1]}c`, pick(c.drive, ['drive2', 'drive3'] as BuildId[]), c.drive === 1 ? `interstellar travel at ${DRIVE.speedC[1]}c` : `${DRIVE.speedC[2]}c`)}
     </table>
     <h2>Drones</h2>
@@ -569,8 +570,12 @@ export class App {
     const rows = sys.bodies.map((b) => {
       const op = s.operations.find((o) => o.bodyId === b.id);
       const drones = op ? s.drones.filter((d) => d.operationId === op.id) : [];
-      const opText = op ? `${drones.length}/${op.slots} drones, ${op.reactors ? `${op.reactors} reactor(s)` : r.location === b.id ? 'ship-powered' : 'no power'}` : '-';
-      const rateText = op ? this.rateText(operationRate(s, op)) || 'nothing' : '';
+      const watched = op ? supervised(s, op) : false;
+      const stored = op ? storeTotal(op) : 0;
+      const storeText = !op ? '' : watched ? ' · collecting' : ` · store ${Math.floor(stored)}/${OP_STORE}${stored >= OP_STORE - 1 ? ' FULL' : ''}`;
+      const opText = op ? `${drones.length}/${op.slots} drones, ${op.reactors ? `${op.reactors} reactor(s)` : r.location === b.id ? 'ship-powered' : 'no power'}${storeText}` : '-';
+      const rate = op ? this.rateText(operationRate(s, op)) : '';
+      const rateText = op ? (rate ? `${rate}${watched ? '' : ` (auto ${Math.round(AUTO_RATE * 100)}%)`}` : 'nothing') : '';
       const sel = this.ui.selectedBody === b.id;
       const custom = nameOf(s, b.id) !== b.name ? ` <span class="quiet">(${esc(b.name)})</span>` : '';
       return `<tr class="${sel ? 'sel' : ''}" data-act="select" data-arg="${b.id}"><td>${r.location === b.id ? '*' : ' '} ${esc(bodyName(s, b.id))}${custom}</td><td title="${esc(CLASS_NOTES[b.cls])}">${esc(b.cls)}</td><td>${dist[b.distance]}</td>
@@ -580,7 +585,9 @@ export class App {
     const salvaging = s.jobs.some((j) => j.payload.kind === 'salvage');
     const derelict = der ? `<p class="goal">A derelict probe drifts here. ${salvaging ? 'Salvage under way.' : this.btn(`Salvage (${formatDuration(SALVAGE_TIME)})`, 'salvage')}</p>` : '';
     const starCustom = nameOf(s, sys.id) !== sys.name ? ` <span class="quiet">(${esc(sys.name)})</span>` : '';
-    return `<h2>${esc(systemName(s, sys.id))}${starCustom} ${this.btn('Rename star', 'rename', sys.id)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it · hover a class for what it means</p>${derelict}
+    const auto = runningOnAuto(s, sys.id);
+    const autoNote = auto.length ? `<p class="goal">Running on auto: ${auto.length} operation${auto.length === 1 ? '' : 's'} away from your ship ${auto.length === 1 ? 'mines' : 'mine'} at the auto rate (${Math.round(AUTO_RATE * 100)}% of full) and ${auto.length === 1 ? 'holds' : 'hold'} the output in ${auto.length === 1 ? 'its' : 'their'} store. Orbit a body to collect from it at full rate; when a store fills, a drone flies it to the nearest ship.</p>` : '';
+    return `${autoNote}<h2>${esc(systemName(s, sys.id))}${starCustom} ${this.btn('Rename star', 'rename', sys.id)}</h2><p class="quiet">${esc(sys.starType)} star · * ship is here · click a row to select it · hover a class for what it means</p>${derelict}
       <table><tr><th>Body</th><th>Class</th><th>Dist</th><th>Scan</th><th>Known deposits</th><th>Operation</th><th class="num">Mining per hour</th></tr>${rows.join('')}</table>
       ${this.bodyPanel()}${this.dronePanel()}`;
   }
@@ -619,15 +626,19 @@ export class App {
       const where = op ? bodyName(s, op.bodyId) : '-';
       const targets = s.operations.filter((o) => o.id !== d.operationId && o.systemId === sysId).map((o) => this.btn(`→ ${bodyName(s, o.bodyId)}`, 'assign', `${d.id}|${o.id}`)).join(' ');
       const dir = d.directive === 'moveWhenDepleted'
-        ? this.btn('move when empty', 'directive', `${d.id}|keepMining`)
-        : this.btn('stay put', 'directive', `${d.id}|moveWhenDepleted`);
+        ? this.btn('auto: move when empty', 'directive', `${d.id}|keepMining`)
+        : d.directive === 'keepMining'
+          ? this.btn('auto: stay put', 'directive', `${d.id}|none`)
+          : this.btn('hand-steered', 'directive', `${d.id}|moveWhenDepleted`);
       const owner = s.replicants.find((x) => x.id === d.ownerId)!;
       const mine = owner.id === s.pov;
       const tag = s.replicants.length > 1 ? ` <span style="color:${owner.color}">●</span>` : '';
-      return `<tr><td>${d.id}${tag}</td><td>${d.kind}</td><td>${where}</td><td class="${d.state === 'unpowered' || d.state === 'idle' ? 'warn' : ''}">${d.state}</td>
+      return `<tr><td>${d.id}${tag}</td><td>${d.kind}</td><td>${where}</td><td class="${d.state === 'unpowered' || d.state === 'idle' || d.state === 'awaiting' ? 'warn' : ''}">${d.state === 'awaiting' ? 'waiting for a ship' : d.state}</td>
         ${mine ? `<td>${dir}</td><td>${targets} ${op ? this.btn('Unassign', 'assign', `${d.id}|none`) : ''}</td>` : `<td colspan="2" class="quiet">${esc(owner.name)}'s drone: switch to ${esc(owner.name)} to give it orders</td>`}</tr>`;
     });
-    return `<h3>Drones</h3><table><tr><th>Drone</th><th>Kind</th><th>At</th><th>State</th><th>Directive</th><th>Send to</th></tr>${rows.join('')}</table>
+    const me = pov(s);
+    const counts = `<p class="quiet">Hand-steered ${manualCount(s, me)}/${maxDrones(me)} (Drone bay) · autonomous ${autoCount(s, me)}/${autonomyCap(me)} (Computer core). Drones on a directive work on their own at ${Math.round(AUTO_RATE * 100)}% when no ship is at their body.</p>`;
+    return `<h3>Drones</h3>${counts}<table><tr><th>Drone</th><th>Kind</th><th>At</th><th>State</th><th>Directive</th><th>Send to</th></tr>${rows.join('')}</table>
       ${elsewhere ? `<p class="quiet">${elsewhere} more drone(s) are working in other systems. Idle drones ride along on interstellar trips.</p>` : '<p class="quiet">Idle (unassigned) drones ride along on interstellar trips.</p>'}
       ${this.state.settings.directivesOn ? '' : '<p class="quiet">Wait-for-me mode: directives are off.</p>'}`;
   }

@@ -14,7 +14,7 @@ export const BUILD_NAMES: Record<BuildId, string> = {
   reactor2: 'Reactor 2', reactor3: 'Reactor 3',
   sensors2: 'Sensors 2', sensors3: 'Sensors 3',
   fabricator2: 'Fabricator 2', fabricator3: 'Fabricator 3',
-  computer2: 'Computer core 2',
+  computer2: 'Computer core 2', computer3: 'Computer core 3',
   drive2: 'Drive 2', drive3: 'Drive 3',
   copyHull: 'Copy: hull', copySystems: 'Copy: systems', copyImprint: 'Copy: mind imprint',
 };
@@ -60,6 +60,13 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'framejack.started': return 'Framejacking engaged.';
     case 'survey.finished': return `Sky survey complete: ${e.observed} star${e.observed === 1 ? '' : 's'} observed${e.changes.length ? `, ${e.changes.length} changed since last look` : ''}.`;
     case 'salvage.finished': return e.found ? `Salvaged the derelict: +${e.metals} metals, +${e.rare} rare.` : 'The derelict was gone before salvage finished.';
+    case 'drone.parked': return `Drone ${e.droneId} finished the ${opBody(state, e.operationId)} operation and found nowhere with room and a reactor. It is parked, waiting for new orders.`;
+    case 'store.full': return `The ${opBody(state, e.operationId)} operation's store is full and there is no ship in the system to deliver to. Mining there has stopped.`;
+    case 'delivery.sent': return `Drone ${e.droneId} is flying the ${opBody(state, e.operationId)} operation's store to ${state.replicants.find((x) => x.id === e.toId)?.name ?? 'the ship'}.`;
+    case 'delivery.arrived': {
+      const got = (['metals', 'volatiles', 'rare'] as const).filter((r) => e.got[r] >= 1).map((r) => `+${Math.floor(e.got[r])} ${r}`).join(', ');
+      return got ? `Drone ${e.droneId} delivered ${got} from ${opBody(state, e.operationId)}.` : `Drone ${e.droneId} reached the ship but the hold was full; it is taking the load back.`;
+    }
     case 'name.given': return `Named ${state.systems.some((x) => x.id === e.targetId) ? 'the star' : defaultName(state, e.targetId)} "${e.name}".`;
     case 'reconcile.finished': return e.ok ? `Reconcile complete: ${e.names} new names, ${e.stars} newer star reports.` : 'Reconcile interrupted.';
     case 'jump.finished': return `Arrived at ${systemName(state, e.systemId)}.`;

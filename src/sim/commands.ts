@@ -3,14 +3,14 @@ import { nameOf } from './names';
 import { CopySpec, copySpecExtra, copySpecProblem, rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
 import { Distance, DroneDirective, GameState, JobPayload } from './state';
-import { RESOURCES, body, cargoCap, maxDrones, newId, replicant, system } from './sim';
+import { RESOURCES, autoCount, autonomyCap, body, cargoCap, manualCount, maxDrones, newId, replicant, returnCargo, system } from './sim';
 
 export type Command =
   | { type: 'queueBuild'; replicantId: string; buildId: BuildId; operationId?: string; spec?: CopySpec }
   | { type: 'scan'; replicantId: string; bodyId: string; level: 1 | 2 }
   | { type: 'travel'; replicantId: string; bodyId: string }
   | { type: 'assignDrone'; droneId: string; operationId: string | null }
-  | { type: 'setDirective'; droneId: string; directive: DroneDirective }
+  | { type: 'setDirective'; droneId: string; directive: DroneDirective | null }
   | { type: 'survey'; replicantId: string }
   | { type: 'salvage'; replicantId: string }
   | { type: 'jump'; replicantId: string; systemId: string }
@@ -27,7 +27,7 @@ const UPGRADE_PATH: Partial<Record<BuildId, [keyof GameState['replicants'][numbe
   reactor2: ['reactor', 1], reactor3: ['reactor', 2],
   sensors2: ['sensors', 1], sensors3: ['sensors', 2],
   fabricator2: ['fabricator', 1], fabricator3: ['fabricator', 2],
-  computer2: ['computer', 1],
+  computer2: ['computer', 1], computer3: ['computer', 2],
   drive2: ['drive', 1], drive3: ['drive', 2],
 };
 const COPY_STAGE: Partial<Record<BuildId, number>> = { copyHull: 1, copySystems: 2, copyImprint: 3 };
@@ -116,7 +116,7 @@ export function apply(state: GameState, cmd: Command): Result {
       if (cmd.buildId === 'generalDrone' || cmd.buildId === 'extractorDrone') {
         const owned = state.drones.filter((d) => d.ownerId === r.id).length;
         const pending = queued.filter((b) => b === 'generalDrone' || b === 'extractorDrone').length;
-        if (owned + pending >= maxDrones(r)) return fail('Drone bay is at its limit');
+        if (owned + pending >= maxDrones(r) + autonomyCap(r)) return fail(`No room: ${maxDrones(r)} hand-steered (Drone bay) and ${autonomyCap(r)} autonomous (Computer core) drones in use`);
       }
 
       let bodyId: string | null = null;
@@ -192,6 +192,10 @@ export function apply(state: GameState, cmd: Command): Result {
     case 'setDirective': {
       const d = state.drones.find((x) => x.id === cmd.droneId);
       if (!d) return fail('No such drone');
+      const owner = replicant(state, d.ownerId);
+      if (owner.transit || owner.systemId !== d.systemId) return fail(`${owner.name} must be in this system to change a directive`);
+      if (d.directive === null && cmd.directive !== null && autoCount(state, owner) >= autonomyCap(owner)) return fail(`The Computer core can run ${autonomyCap(owner)} autonomous drones; upgrade it for more`);
+      if (d.directive !== null && cmd.directive === null && manualCount(state, owner) >= maxDrones(owner)) return fail(`The Drone bay can steer ${maxDrones(owner)} drones by hand`);
       d.directive = cmd.directive;
       return { ok: true };
     }
@@ -199,7 +203,8 @@ export function apply(state: GameState, cmd: Command): Result {
       const d = state.drones.find((x) => x.id === cmd.droneId);
       if (!d) return fail('No such drone');
       if (replicant(state, d.ownerId).transit) return fail('The ship is between stars');
-      state.jobs = state.jobs.filter((j) => !(j.payload.kind === 'droneTravel' && j.payload.droneId === d.id));
+      returnCargo(state, d.id);
+      state.jobs = state.jobs.filter((j) => !((j.payload.kind === 'droneTravel' || j.payload.kind === 'deliver') && j.payload.droneId === d.id));
       if (cmd.operationId === null) {
         d.operationId = null;
         d.state = 'idle';

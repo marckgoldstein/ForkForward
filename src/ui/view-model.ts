@@ -23,6 +23,8 @@ export function needsYou(state: GameState, r: Replicant = pov(state)): NeedsYou[
       out.push({ text: `${bodyName(state, op.bodyId)} operation will stop if you leave (no reactor)`, action: { label: 'Build reactor', screen: 'system', select: op.bodyId } });
     }
   }
+  const waiting = state.drones.filter((d) => d.state === 'awaiting' && d.systemId === sys.id && d.ownerId === r.id);
+  if (waiting.length) out.push({ text: `${waiting.length} hand-steered drone(s) waiting for a ship; give them a directive to work on their own`, action: { label: 'Drones', screen: 'system' } });
   const idle = state.drones.filter((d) => d.state === 'idle' && d.systemId === sys.id && d.ownerId === r.id);
   if (idle.length) out.push({ text: `${idle.length} drone(s) idle`, action: { label: 'Assign', screen: 'system' } });
   for (const res of ['metals', 'volatiles', 'rare'] as Resource[]) {

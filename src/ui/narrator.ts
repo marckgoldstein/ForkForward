@@ -11,7 +11,7 @@ import { power } from './view-model';
 
 /** Repeatable entries wait at least this long (sim time) before firing again. */
 export const REPEAT_GAP_MS = 12 * HOUR;
-const UPGRADES = new Set(['droneBay2', 'droneBay3', 'cargo2', 'cargo3', 'reactor2', 'reactor3', 'sensors2', 'sensors3', 'fabricator2', 'fabricator3', 'computer2']);
+const UPGRADES = new Set(['droneBay2', 'droneBay3', 'cargo2', 'cargo3', 'reactor2', 'reactor3', 'sensors2', 'sensors3', 'fabricator2', 'fabricator3', 'computer2', 'computer3']);
 
 export interface NarrateContext { awayMs?: number }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILDS, COMPONENTS, HOUR, MIN, MINING_RATES, START } from './config';
+import { BUILDS, COMPONENTS, AUTO_RATE, HOUR, MIN, MINING_RATES, START } from './config';
 
 const ROCKY = MINING_RATES.rocky.general.metals;
 import { apply, Command } from './commands';
@@ -61,7 +61,9 @@ describe('operations and mining', () => {
     const before = stock(s).metals;
     advance(s, s.clock.simTimeMs + 2 * HOUR);
     expect(s.drones[0]!.state).toBe('mining');
-    expect(stock(s).metals - before).toBeCloseTo(2 * ROCKY);
+    // Away from the ship it mines at the auto rate into the operation's store, not the stockpile.
+    expect(s.operations[0]!.store.metals).toBeCloseTo(2 * ROCKY * AUTO_RATE);
+    expect(stock(s).metals).toBeCloseTo(before);
   });
 
   it('when power runs short the newest drone waits instead of failing silently', () => {

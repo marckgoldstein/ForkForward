@@ -5,7 +5,7 @@ import { applyDueChanges, generateGalaxy, skySurvey, StarKnowledge, Derelict, Ga
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
 
-export const SAVE_VERSION = 4;
+export const SAVE_VERSION = 5;
 export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
@@ -90,6 +90,10 @@ export interface Operation {
   bodyId: string;
   slots: number;
   reactors: number;
+  /** Mined but not yet collected: a ship orbiting the body collects it, or a drone delivers it when full. */
+  store: Record<Resource, number>;
+  /** Store full with no ship in the system to deliver to (so the event fires once). */
+  waiting?: boolean;
 }
 
 /** keepMining: stay put. moveWhenDepleted: when this body runs out, move to the richest operation with room (needs directives on). */
@@ -101,8 +105,10 @@ export interface Drone {
   systemId: string;
   kind: 'general' | 'extractor';
   operationId: string | null;
-  directive: DroneDirective;
-  state: 'idle' | 'travelling' | 'mining' | 'unpowered';
+  /** null: hand-steered (counts against the Drone bay and mines only with a ship at its body). */
+  directive: DroneDirective | null;
+  /** awaiting: hand-steered with no ship at its body. delivering: flying the operation's store to a ship. */
+  state: 'idle' | 'travelling' | 'mining' | 'unpowered' | 'awaiting' | 'delivering';
 }
 
 export type JobPayload =
@@ -113,7 +119,8 @@ export type JobPayload =
   | { kind: 'survey' }
   | { kind: 'salvage'; derelictId: string }
   | { kind: 'jump'; fromSystemId: string; toSystemId: string }
-  | { kind: 'reconcile'; withId: string };
+  | { kind: 'reconcile'; withId: string }
+  | { kind: 'deliver'; droneId: string; operationId: string; leg: 'out' | 'back'; cargo: Record<Resource, number> };
 
 export interface Job {
   id: string;
@@ -290,6 +297,11 @@ export function migrate(s: GameState): GameState | null {
     for (const sys of s.systems) for (const b of sys.bodies) b.cls ??= bodyClass(b.type, 1);
     s.version = 4;
   }
+  if (s.version === 4) {
+    // Operations now hold what they mine until it is collected.
+    for (const op of s.operations) op.store ??= { metals: 0, volatiles: 0, rare: 0 };
+    s.version = 5;
+  }
   return s.version === SAVE_VERSION ? s : null;
 }
 
@@ -305,7 +317,7 @@ function developHome(state: GameState): void {
   home.stockpile = { ...POC2_START.stock };
   for (const b of home.bodies) b.scanLevel = b.type === 'belt' || b.type === 'dwarf' ? 2 : 1;
   const sites = ['b1', 'b5', 'b3']; // Inner II (metals), Icy moon (volatiles), Belt (metals, rare)
-  state.operations = sites.map((bodyId, i) => ({ id: `op${i + 1}`, systemId: 's1', bodyId, slots: 2, reactors: 1 }));
+  state.operations = sites.map((bodyId, i) => ({ id: `op${i + 1}`, systemId: 's1', bodyId, slots: 2, reactors: 1, store: { metals: 0, volatiles: 0, rare: 0 } }));
   state.drones = ['op1', 'op2', 'op3', 'op3'].map((operationId, i) => ({
     id: `d${i + 1}`, ownerId: r.id, systemId: 's1', kind: 'general', operationId, directive: 'moveWhenDepleted', state: 'mining',
   }));

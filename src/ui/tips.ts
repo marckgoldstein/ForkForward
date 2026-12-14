@@ -17,8 +17,8 @@ const BUILD_WHAT: Record<BuildId, string> = {
   standaloneReactor: `A fusion reactor at this operation giving ${STANDALONE_REACTOR_POWER} power, so its drones keep mining after the ship leaves. Without one, the operation stops when you go.`,
   generalDrone: 'A general mining drone. It mines whatever the body offers: metals on rocky worlds and belts, volatiles on gas giants and icy worlds, and a little rare on deep-scanned belts and dwarfs. Draws 1 power.',
   extractorDrone: 'A specialist drone that mines only rare elements, about 2.5x faster than a general drone, on deep-scanned belts and dwarf planets. Draws 2 power. Needs Sensors 2.',
-  droneBay2: 'Lets the ship control 4 drones instead of 2.',
-  droneBay3: 'Lets the ship control 6 drones.',
+  droneBay2: 'Lets the ship steer 4 drones by hand instead of 2. Drones on a directive count against the Computer core instead.',
+  droneBay3: 'Lets the ship steer 6 drones by hand.',
   cargo2: 'Raises the stockpile cap to 1500 of each resource (from 600). Anything mined past the cap is lost. Also how much the ship carries on interstellar trips.',
   cargo3: 'Raises the stockpile cap to 4000 of each resource.',
   reactor2: 'Ship reactor to 10 power (from 6). Ship power runs the fabricator (2), scans and surveys (1), and drones at the body the ship orbits.',
@@ -27,7 +27,8 @@ const BUILD_WHAT: Record<BuildId, string> = {
   sensors3: 'Scan any body in the system from anywhere, and sky surveys reach 20 light-years.',
   fabricator2: 'Builds 1.5x faster, and is required to build the copy.',
   fabricator3: 'Builds 2x faster.',
-  computer2: 'Raises the framejack charge cap from 4 to 8.',
+  computer2: 'Runs 10 autonomous drones on directives (from 5), and raises the framejack charge cap from 4 to 8.',
+  computer3: 'Runs 15 autonomous drones on directives (from 10), and raises the framejack charge cap from 8 to 12.',
   drive2: `Interstellar drive at ${DRIVE.speedC[1]}c. Unlocks travel between stars on the Star map. Trips cost ${DRIVE.fuelPerLy} volatiles per light-year.`,
   drive3: `Doubles interstellar speed to ${DRIVE.speedC[2]}c, halving trip times.`,
   copyHull: 'Stage 1 of 3 of the copy: the hull. Stages must be built in order.',
@@ -74,8 +75,10 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
       break;
     case 'directive':
       tip = b === 'keepMining'
-        ? 'Directive is "move when empty": when this body runs out, the drone moves itself to the richest operation with room. Click to switch to "stay put".'
-        : 'Directive is "stay put": the drone stays even when the body runs out. Click to switch to "move when empty".';
+        ? 'Directive "move when empty": the drone works on its own, imbued with your intent. When this body runs out it moves to the richest operation in the system that has room and its own reactor; if there is none, it parks and waits. Away from your ship it mines at 80%. Click to switch to "stay put".'
+        : b === 'none'
+          ? 'Directive "stay put": the drone works on its own and never leaves this body, even when it runs out. Away from your ship it mines at 80%. Click to make it hand-steered.'
+          : 'Hand-steered: no directive. The drone counts against your Drone bay instead of the Computer core, and only mines while a ship orbits its body. Click to give it the "move when empty" directive (uses a Computer core slot). You must be in this system to change directives.';
       break;
     case 'skip': tip = 'Testing tool: jump the whole simulation forward to the moment this job finishes. Everything else (mining, other jobs, the galaxy) advances by the same amount.'; break;
     case 'framejack': tip = 'Framejack: spend 1 charge to run the clock at 3x for the next 10 real minutes. Charges build at 1 per hour up to your computer core\'s cap.'; break;

@@ -32,21 +32,31 @@ export const COMPONENTS = {
   fabricator: { speed: [1, 1.5, 2] },
   sensors: { levels: 3 },
   cargo: { cap: [600, 1500, 4000] },
-  computer: { framejackCap: [4, 8] },
+  computer: { framejackCap: [4, 8, 12], autonomyCap: [5, 10, 15] },
 } as const;
 
 export const STANDALONE_REACTOR_POWER = 4;
 export const OPERATION_SLOTS = { base: 2, perExpansion: 2 } as const;
 
+// ---------- autonomous drones ----------
+
+/** Drones mine at full rate only while a ship orbits their body; on a directive, away from the ship, at this share. */
+export const AUTO_RATE = 0.8;
+/** What an operation can hold (all resources together) before a drone must deliver it or a ship collects it. */
+export const OP_STORE = 300;
+
 export type BodyType = 'rocky' | 'belt' | 'gas' | 'icy' | 'dwarf';
 
-/** Per drone, per real hour. Rare requires a deep scan of the body. */
+/**
+ * Per drone, per real hour, at full (supervised) rate. Rare requires a deep scan of the body.
+ * Raised 25% when the 80% auto rate arrived, so drones on auto mine what drones used to.
+ */
 export const MINING_RATES: Record<BodyType, { general: Record<Resource, number>; extractorRare: number }> = {
-  rocky: { general: { metals: 40, volatiles: 0, rare: 0 }, extractorRare: 0 },
-  belt: { general: { metals: 40, volatiles: 0, rare: 1.5 }, extractorRare: 4 },
-  gas: { general: { metals: 0, volatiles: 30, rare: 0 }, extractorRare: 0 },
-  icy: { general: { metals: 0, volatiles: 30, rare: 0 }, extractorRare: 0 },
-  dwarf: { general: { metals: 15, volatiles: 5, rare: 3 }, extractorRare: 8 },
+  rocky: { general: { metals: 50, volatiles: 0, rare: 0 }, extractorRare: 0 },
+  belt: { general: { metals: 50, volatiles: 0, rare: 1.875 }, extractorRare: 5 },
+  gas: { general: { metals: 0, volatiles: 37.5, rare: 0 }, extractorRare: 0 },
+  icy: { general: { metals: 0, volatiles: 37.5, rare: 0 }, extractorRare: 0 },
+  dwarf: { general: { metals: 18.75, volatiles: 6.25, rare: 3.75 }, extractorRare: 10 },
 };
 
 export const SCAN_TIME = { surface: 10 * MIN, deep: 30 * MIN } as const;
@@ -72,6 +82,7 @@ export const BUILDS = {
   fabricator2: { cost: { metals: 250, volatiles: 50, rare: 10 }, timeMs: 1.5 * HOUR },
   fabricator3: { cost: { metals: 500, volatiles: 100, rare: 25 }, timeMs: 4 * HOUR },
   computer2: { cost: { metals: 120, volatiles: 20, rare: 10 }, timeMs: 1 * HOUR },
+  computer3: { cost: { metals: 300, volatiles: 60, rare: 25 }, timeMs: 3 * HOUR },
   copyHull: { cost: { metals: 450 }, timeMs: 2 * HOUR },
   copySystems: { cost: { volatiles: 150, rare: 30 }, timeMs: 2 * HOUR },
   copyImprint: { cost: { rare: 30 }, timeMs: 1 * HOUR },
@@ -126,7 +137,7 @@ export const UPGRADE_CHAIN = {
   fabricator: ['fabricator2', 'fabricator3'],
   sensors: ['sensors2', 'sensors3'],
   cargo: ['cargo2', 'cargo3'],
-  computer: ['computer2'],
+  computer: ['computer2', 'computer3'],
   drive: ['drive2', 'drive3'],
 } as const satisfies Record<string, readonly BuildId[]>;
 

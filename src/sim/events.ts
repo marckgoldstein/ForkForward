@@ -16,6 +16,10 @@ export type SimEvent = { time: number } & (
   | { type: 'framejack.started'; replicantId: string }
   | { type: 'survey.finished'; replicantId?: string; observed: number; changes: { systemId: string; ageYears: number; notes: string[] }[] }
   | { type: 'salvage.finished'; replicantId?: string; systemId: string; metals: number; rare: number; found: boolean }
+  | { type: 'drone.parked'; droneId: string; operationId: string }
+  | { type: 'store.full'; operationId: string }
+  | { type: 'delivery.sent'; operationId: string; droneId: string; toId: string }
+  | { type: 'delivery.arrived'; operationId: string; droneId: string; got: Record<Resource, number> }
   | { type: 'name.given'; replicantId: string; targetId: string; name: string }
   | { type: 'reconcile.finished'; replicantId: string; withId: string; ok: boolean; names: number; stars: number; theirNames: number }
   | { type: 'jump.finished'; replicantId?: string; systemId: string; ageYears: number | null; notes: string[]; wrong: boolean }

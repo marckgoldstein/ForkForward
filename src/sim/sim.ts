@@ -11,13 +11,15 @@ import {
   FRAMEJACK,
   TRAVEL_TIME,
   YEAR_MS,
+  AUTO_RATE,
+  OP_STORE,
 } from './config';
 import { autoName, makeCopy, pov, reconcile, updateMemories } from './family';
 import { nameOf } from './names';
 import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
-import { Body, Drone, GameState, Job, Operation, Replicant, StarSystem } from './state';
+import { Body, Distance, Drone, GameState, Job, Operation, Replicant, StarSystem } from './state';
 
 export const RESOURCES: Resource[] = ['metals', 'volatiles', 'rare'];
 
@@ -46,6 +48,31 @@ export function shipPower(r: Replicant): number {
 }
 export function maxDrones(r: Replicant): number {
   return COMPONENTS.droneBay.maxDrones.at(r.components.droneBay - 1) ?? 0;
+}
+/** How many drones on a directive the Computer core can run. */
+export function autonomyCap(r: Replicant): number {
+  return COMPONENTS.computer.autonomyCap.at(r.components.computer - 1) ?? 0;
+}
+/** Drones on a directive (autonomous) and hand-steered drones, for a replicant. */
+export function autoCount(state: GameState, r: Replicant): number {
+  return state.drones.filter((d) => d.ownerId === r.id && d.directive !== null).length;
+}
+export function manualCount(state: GameState, r: Replicant): number {
+  return state.drones.filter((d) => d.ownerId === r.id && d.directive === null).length;
+}
+/** Is a ship orbiting this operation's body? Supervised operations mine at full rate and collect straight away. */
+export function supervised(state: GameState, op: Operation): boolean {
+  return state.replicants.some((r) => !r.transit && r.systemId === op.systemId && r.location === op.bodyId);
+}
+export function storeTotal(op: Operation): number {
+  return op.store.metals + op.store.volatiles + op.store.rare;
+}
+/** A drone pulled off a delivery puts what it carried back in its operation's store. */
+export function returnCargo(state: GameState, droneId: string): void {
+  const j = state.jobs.find((x) => x.payload.kind === 'deliver' && x.payload.droneId === droneId);
+  if (!j || j.payload.kind !== 'deliver') return;
+  const op = state.operations.find((o) => o.id === (j.payload as { operationId: string }).operationId);
+  if (op) for (const res of RESOURCES) op.store[res] += j.payload.cargo[res];
 }
 export function fabricatorSpeed(r: Replicant): number {
   return COMPONENTS.fabricator.speed.at(r.components.fabricator - 1) ?? 1;
@@ -106,9 +133,12 @@ export function assignPower(state: GameState, events: SimEvent[]): void {
     const ship = state.replicants.find((r) => r.systemId === op.systemId && r.location === op.bodyId);
     const before = operationPowered(state, op);
     const drones = state.drones
-      .filter((d) => d.operationId === op.id && d.state !== 'travelling' && d.state !== 'idle')
+      .filter((d) => d.operationId === op.id && d.state !== 'travelling' && d.state !== 'idle' && d.state !== 'delivering')
       .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+    const watched = !!ship;
     for (const d of drones) {
+      // Without a ship at the body, only drones on a directive work (and only with directives on).
+      if (!watched && (d.directive === null || !state.settings.directivesOn)) { d.state = 'awaiting'; continue; }
       const need = droneDraw(d);
       if (local >= need) {
         local -= need;
@@ -125,6 +155,36 @@ export function assignPower(state: GameState, events: SimEvent[]): void {
       events.push({ time: state.clock.simTimeMs, type: after ? 'operation.powered' : 'operation.unpowered', operationId: op.id });
     }
   }
+}
+
+/**
+ * What an operation mines per real hour right now: powered drones only, deposits that remain,
+ * at the auto rate without a ship at the body, and nothing while its store is full and unwatched.
+ */
+export function operationRate(state: GameState, op: Operation): Record<Resource, number> {
+  const b = body(system(state, op.systemId), op.bodyId);
+  const rates = MINING_RATES[b.type];
+  const out: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+  for (const d of state.drones) {
+    if (d.operationId !== op.id || d.state !== 'mining') continue;
+    if (d.kind === 'general') {
+      out.metals += rates.general.metals;
+      out.volatiles += rates.general.volatiles;
+      if (b.scanLevel >= 2) out.rare += rates.general.rare;
+    } else if (b.scanLevel >= 2) out.rare += rates.extractorRare;
+  }
+  const watched = supervised(state, op);
+  for (const res of RESOURCES) {
+    if (b.deposits[res] <= 0) out[res] = 0;
+    else if (!watched) out[res] *= AUTO_RATE;
+  }
+  if (!watched && storeTotal(op) >= OP_STORE - 1e-6) for (const res of RESOURCES) out[res] = 0;
+  return out;
+}
+
+/** Is any operation in this system mining at the auto rate right now? */
+export function runningOnAuto(state: GameState, systemId: string): Operation[] {
+  return state.operations.filter((o) => o.systemId === systemId && !supervised(state, o) && RESOURCES.some((r) => operationRate(state, o)[r] > 0));
 }
 
 function operationPowered(state: GameState, op: Operation): boolean {
@@ -154,23 +214,21 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
     const depleted: string[] = [];
     for (const op of state.operations.filter((o) => o.systemId === sys.id)) {
       const b = body(sys, op.bodyId);
-      const rates = MINING_RATES[b.type];
-      const want: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
-      for (const d of state.drones) {
-        if (d.operationId !== op.id || d.state !== 'mining') continue;
-        if (d.kind === 'general') {
-          want.metals += rates.general.metals * hours;
-          want.volatiles += rates.general.volatiles * hours;
-          if (b.scanLevel >= 2) want.rare += rates.general.rare * hours;
-        } else if (b.scanLevel >= 2) {
-          want.rare += rates.extractorRare * hours;
-        }
+      const watched = supervised(state, op);
+      const rate = operationRate(state, op);
+      const want: Record<Resource, number> = { metals: rate.metals * hours, volatiles: rate.volatiles * hours, rare: rate.rare * hours };
+      if (!watched) {
+        // Unwatched output goes into the operation's own store, which holds OP_STORE in all.
+        const room = Math.max(0, OP_STORE - storeTotal(op));
+        const total = want.metals + want.volatiles + want.rare;
+        if (total > room) for (const res of RESOURCES) want[res] *= room / total;
       }
       for (const res of RESOURCES) {
         if (want[res] <= 0 || b.deposits[res] <= 0) continue;
         const take = Math.min(want[res], b.deposits[res]);
         b.deposits[res] -= take;
-        gained[res] += take;
+        if (watched) gained[res] += take;
+        else op.store[res] += take;
         if (b.deposits[res] <= 1e-6) {
           b.deposits[res] = 0;
           events.push({ time: state.clock.simTimeMs, type: 'body.depleted', bodyId: b.id, resource: res });
@@ -193,6 +251,59 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
   }
 }
 
+/** Move up to the hold limit from an operation's store into its system's stockpile; the rest stays in the store. */
+export function collectFrom(state: GameState, op: Operation, from: Record<Resource, number> = op.store): Record<Resource, number> {
+  const sys = system(state, op.systemId);
+  const cap = systemCap(state, sys);
+  const got: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
+  for (const res of RESOURCES) {
+    const take = Math.min(from[res], Math.max(0, cap - sys.stockpile[res]));
+    if (take <= 0) continue;
+    sys.stockpile[res] += take;
+    from[res] -= take;
+    got[res] = take;
+  }
+  return got;
+}
+
+/**
+ * Collection: a ship orbiting a body empties that operation's store. An unwatched operation whose
+ * store is full sends one drone with the whole store to the nearest ship in the system, then back.
+ */
+function collectAndDeliver(state: GameState, events: SimEvent[]): void {
+  for (const op of state.operations) {
+    if (storeTotal(op) <= 0) continue;
+    if (supervised(state, op)) { collectFrom(state, op); continue; }
+    if (storeTotal(op) < OP_STORE - 1e-6) continue;
+    const sys = system(state, op.systemId);
+    const ships = state.replicants.filter((r) => !r.transit && r.systemId === op.systemId && r.location);
+    if (!ships.length) {
+      if (!op.waiting) { op.waiting = true; events.push({ time: state.clock.simTimeMs, type: 'store.full', operationId: op.id }); }
+      continue;
+    }
+    if (state.drones.some((d) => d.operationId === op.id && d.state === 'delivering')) continue;
+    const carrier = state.drones
+      .filter((d) => d.operationId === op.id && d.state === 'mining')
+      .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))[0];
+    if (!carrier) continue;
+    const order: Distance[] = ['near', 'mid', 'far', 'veryFar'];
+    const at = order.indexOf(body(sys, op.bodyId).distance);
+    const target = ships.sort((a, b) => Math.abs(order.indexOf(body(sys, a.location!).distance) - at) - Math.abs(order.indexOf(body(sys, b.location!).distance) - at))[0]!;
+    const gap = Math.abs(order.indexOf(body(sys, target.location!).distance) - at);
+    op.waiting = false;
+    carrier.state = 'delivering';
+    const cargo = { ...op.store };
+    op.store = { metals: 0, volatiles: 0, rare: 0 };
+    state.jobs.push({ id: newId(state, 'j'), ownerId: carrier.ownerId, status: 'queued', durationMs: deliveryLegMs(gap), startsAt: -1, endsAt: -1, payload: { kind: 'deliver', droneId: carrier.id, operationId: op.id, leg: 'out', cargo } });
+    events.push({ time: state.clock.simTimeMs, type: 'delivery.sent', operationId: op.id, droneId: carrier.id, toId: target.id });
+  }
+}
+
+/** One leg of a drone delivery: 10 minutes plus 8 per orbit band between the operation and the ship. */
+export function deliveryLegMs(bands: number): number {
+  return (10 + 8 * bands) * 60_000;
+}
+
 /** Can this drone still mine anything at this operation's body? */
 export function canMine(state: GameState, droneKind: Drone['kind'], op: Operation): boolean {
   const b = body(system(state, op.systemId), op.bodyId);
@@ -210,9 +321,10 @@ function relocateDrones(state: GameState, opId: string, events: SimEvent[]): voi
     const options = state.operations
       .filter((o) => o.id !== opId && o.systemId === from.systemId && canMine(state, d.kind, o))
       .filter((o) => state.drones.filter((x) => x.operationId === o.id).length < o.slots)
+      .filter((o) => o.reactors > 0) // locked intent: it only goes where it can work on its own
       .sort((a, b) => totalDeposit(state, b) - totalDeposit(state, a));
     const to = options[0];
-    if (!to) continue;
+    if (!to) { events.push({ time: state.clock.simTimeMs, type: 'drone.parked', droneId: d.id, operationId: opId }); continue; }
     d.operationId = to.id;
     d.state = 'travelling';
     const dist = body(system(state, to.systemId), to.bodyId).distance;
@@ -235,7 +347,7 @@ function startQueued(state: GameState, events: SimEvent[]): void {
     for (const job of mine.filter((j) => j.status === 'queued')) {
       const kind = job.payload.kind;
       const busy = mine.some((j) => j.status === 'running' && j.payload.kind === kind);
-      if (busy && kind !== 'droneTravel') continue;
+      if (busy && kind !== 'droneTravel' && kind !== 'deliver') continue;
       const draw = kind === 'build' ? POWER_DRAW.fabricator : kind === 'scan' || kind === 'survey' || kind === 'salvage' ? POWER_DRAW.scan : 0;
       if (draw > shipSpare(state, r)) continue;
       const duration = kind === 'build' ? job.durationMs / fabricatorSpeed(r) : job.durationMs;
@@ -254,6 +366,7 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
   const p = job.payload;
   state.jobs = state.jobs.filter((j) => j !== job);
   if (p.kind === 'jump') return arrive(state, r, p.toSystemId, events);
+  if (p.kind === 'deliver') return deliverLeg(state, job, events);
   const sys = system(state, r.systemId);
   switch (p.kind) {
     case 'survey': {
@@ -311,7 +424,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
   const c = r.components;
   switch (id) {
     case 'operation':
-      state.operations.push({ id: newId(state, 'op'), systemId: r.systemId, bodyId: bodyId!, slots: OPERATION_SLOTS.base, reactors: 0 });
+      state.operations.push({ id: newId(state, 'op'), systemId: r.systemId, bodyId: bodyId!, slots: OPERATION_SLOTS.base, reactors: 0, store: { metals: 0, volatiles: 0, rare: 0 } });
       break;
     case 'operationExpansion': {
       const op = state.operations.find((o) => o.id === operationId);
@@ -331,7 +444,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
         systemId: r.systemId,
         kind: id === 'generalDrone' ? 'general' : 'extractor',
         operationId: null,
-        directive: 'moveWhenDepleted',
+        directive: autoCount(state, r) < autonomyCap(r) ? 'moveWhenDepleted' : null,
         state: 'idle',
       });
       break;
@@ -340,7 +453,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
     case 'reactor2': case 'reactor3': c.reactor += 1; break;
     case 'sensors2': case 'sensors3': c.sensors += 1; break;
     case 'fabricator2': case 'fabricator3': c.fabricator += 1; break;
-    case 'computer2': c.computer += 1; break;
+    case 'computer2': case 'computer3': c.computer += 1; break;
     case 'drive2': case 'drive3': c.drive += 1; break;
     case 'copyHull': r.copyStage = 1; break;
     case 'copySystems': r.copyStage = 2; break;
@@ -351,6 +464,22 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
 // ---------- interstellar ----------
 
 /** Arrival: unload the hold, bring drones aboard into the system, and compare old data with what is here. */
+function deliverLeg(state: GameState, job: Job, events: SimEvent[]): void {
+  const p = job.payload as Extract<Job['payload'], { kind: 'deliver' }>;
+  const d = state.drones.find((x) => x.id === p.droneId);
+  const op = state.operations.find((o) => o.id === p.operationId);
+  if (!d || !op) return;
+  if (p.leg === 'out') {
+    const someone = state.replicants.some((r) => !r.transit && r.systemId === op.systemId);
+    const got = someone ? collectFrom(state, op, p.cargo) : { metals: 0, volatiles: 0, rare: 0 };
+    events.push({ time: job.endsAt, type: 'delivery.arrived', operationId: op.id, droneId: d.id, got });
+    state.jobs.push({ id: newId(state, 'j'), ownerId: d.ownerId, status: 'queued', durationMs: job.durationMs, startsAt: -1, endsAt: -1, payload: { ...p, leg: 'back' } });
+  } else {
+    for (const res of RESOURCES) op.store[res] += p.cargo[res]; // whatever did not fit comes back
+    d.state = 'unpowered'; // assignPower decides right after
+  }
+}
+
 function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimEvent[]): void {
   const now = state.clock.simTimeMs;
   const sys = system(state, toSystemId);
@@ -361,6 +490,8 @@ function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimE
   r.transit = null;
   deposit(state, sys, r.hold);
   r.hold = { metals: 0, volatiles: 0, rare: 0 };
+  // Visiting a system collects what its operations have stored, up to the hold limit.
+  for (const op of state.operations.filter((o) => o.systemId === sys.id)) { collectFrom(state, op); op.waiting = false; }
   const actual = snapshotAt(state, sys.id, now);
   learn(state, r, sys.id, { level: 'visited', asOf: now, observedAt: now, data: actual });
   const notes = old ? differences(old.data, actual, (id) => nameOf(state, id, r.id)) : [];
@@ -390,6 +521,7 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   const events: SimEvent[] = [];
   for (let guard = 0; guard < 100_000; guard++) {
     applyDueChanges(state);
+    collectAndDeliver(state, events);
     startQueued(state, events);
     assignPower(state, events);
     const running = state.jobs.filter((j) => j.status === 'running');
@@ -410,41 +542,19 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   return events;
 }
 
-/** What an operation is mining right now, per real hour (only powered drones on deposits that remain). */
-export function operationRate(state: GameState, op: Operation): Record<Resource, number> {
-  const b = body(system(state, op.systemId), op.bodyId);
-  const rates = MINING_RATES[b.type];
-  const out: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
-  for (const d of state.drones) {
-    if (d.operationId !== op.id || d.state !== 'mining') continue;
-    if (d.kind === 'general') {
-      out.metals += rates.general.metals;
-      out.volatiles += rates.general.volatiles;
-      if (b.scanLevel >= 2) out.rare += rates.general.rare;
-    } else if (b.scanLevel >= 2) out.rare += rates.extractorRare;
-  }
-  for (const res of RESOURCES) if (b.deposits[res] <= 0) out[res] = 0;
-  return out;
-}
-
 /** Real ms until the first deposit being mined runs out at current rates (Infinity if none). */
 function timeToDepletion(state: GameState): number {
   let best = Infinity;
   for (const op of state.operations) {
     const b = body(system(state, op.systemId), op.bodyId);
-    const rates = MINING_RATES[b.type];
-    const perHour: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
-    for (const d of state.drones) {
-      if (d.operationId !== op.id || d.state !== 'mining') continue;
-      if (d.kind === 'general') {
-        perHour.metals += rates.general.metals;
-        perHour.volatiles += rates.general.volatiles;
-        if (b.scanLevel >= 2) perHour.rare += rates.general.rare;
-      } else if (b.scanLevel >= 2) perHour.rare += rates.extractorRare;
-    }
+    const perHour = operationRate(state, op);
+    let total = 0;
     for (const res of RESOURCES) {
+      total += perHour[res];
       if (perHour[res] > 0 && b.deposits[res] > 0) best = Math.min(best, (b.deposits[res] / perHour[res]) * HOUR);
     }
+    // An unwatched store filling up is a boundary too: mining stops and a drone sets off.
+    if (total > 0 && !supervised(state, op)) best = Math.min(best, (Math.max(0, OP_STORE - storeTotal(op)) / total) * HOUR);
   }
   return best;
 }
