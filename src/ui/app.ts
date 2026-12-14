@@ -545,10 +545,12 @@ export class App {
     <h2>Drones</h2>
     <p>${this.btn(`Build general drone (${costText('generalDrone')})`, 'build', 'generalDrone')}
        ${this.btn(`Build extractor drone (${costText('extractorDrone')})`, 'build', 'extractorDrone')}</p>
-    <h2>Replication</h2>
-    <p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. Needs Fabricator 2. A new copy gets the spec below, one drone and a copy of what you know.</p>
+    <h2>Replicate Yourself</h2>
+    ${c.fabricator < 2
+      ? `<p class="quiet">${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Building a copy of yourself needs Fabricator 2. Upgrade the fabricator above to unlock it.</p>`
+      : `<p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. A new copy gets the spec below, one drone and a copy of what you know.</p>
     <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>
-    ${this.specPicker()}`;
+    ${this.specPicker()}`}`;
   }
 
   private system(): string {
