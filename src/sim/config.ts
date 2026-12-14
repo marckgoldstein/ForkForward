@@ -109,6 +109,10 @@ export const GALAXY = {
   goalDistanceLy: [8, 13.5],
 } as const;
 
+export const POC3_START = {
+  stock: { metals: 1200, volatiles: 700, rare: 120 },
+} as const;
+
 export const POC2_START = {
   stock: { metals: 900, volatiles: 600, rare: 60 },
 } as const;

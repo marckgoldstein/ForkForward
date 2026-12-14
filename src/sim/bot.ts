@@ -153,7 +153,7 @@ export function playRun(seed: number, checkInHours: number[], maxHours = 120, st
       for (let i = 0; i < 20 && act(s); i++);
       note(advance(s, t * HOUR + (m + 1) * MIN));
     }
-    if (s.replicants[0]!.copyStage >= 3) break;
+    if (s.replicants.length > 1) break;
   }
   const done = milestones.find((m) => m.label === 'First copy');
   return { milestones, finishedHours: done ? done.hours : null, checkIns, lost: s.stats.lostToCap };

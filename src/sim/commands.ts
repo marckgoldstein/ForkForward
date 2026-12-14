@@ -1,4 +1,5 @@
 import { BUILDS, BuildId, Cost, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, TRAVEL_TIME } from './config';
+import { rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
 import { Distance, DroneDirective, GameState, JobPayload } from './state';
 import { RESOURCES, body, cargoCap, maxDrones, newId, replicant, system } from './sim';
@@ -72,14 +73,17 @@ export function apply(state: GameState, cmd: Command): Result {
       from.stockpile.volatiles -= fuel;
       // Load what fits in the hold; each system keeps its own stockpile.
       const cap = cargoCap(r);
+      // Copies staying behind share this stockpile: a leaving copy takes at most half of it.
+      const sharing = state.replicants.some((o) => o !== r && !o.transit && o.systemId === from.id);
       for (const res of RESOURCES) {
-        const take = Math.min(cap, from.stockpile[res]);
+        const take = Math.min(cap, sharing ? Math.floor(from.stockpile[res] / 2) : from.stockpile[res]);
         r.hold[res] = take;
         from.stockpile[res] -= take;
       }
       from.storageCap = Math.max(from.storageCap ?? 0, cap);
       // Leaving freezes what we know of this system; it ages from now on.
       (state.knowledge[r.id] ??= {})[from.id] = { level: 'visited', asOf: now, observedAt: now, data: snapshotAt(state, from.id, now) };
+      rememberDeparture(state, r, to.name);
       const duration = tripTimeMs(r, ly);
       r.transit = { fromSystemId: from.id, toSystemId: to.id, departAt: now, arriveAt: now + duration };
       r.location = null;

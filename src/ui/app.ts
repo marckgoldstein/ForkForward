@@ -2,11 +2,12 @@ import { BUILDS, BuildId, COMPONENTS, DRIVE, Resource, SALVAGE_TIME, SCAN_TIME, 
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
-import { advance, cargoCap, operationRate, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
-import { GameState, HISTORY_LIMIT, SAVE_VERSION, StartKind, StarSystem, newGame } from '../sim/state';
+import { advance, cargoCap, operationRate, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
+import { GameState, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { INTERESTS, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
 import { distanceLy, fuelFor, knowledgeOf, presentDerelict, shipPosition, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { BUILD_NAMES, bodyName, costText, eventText, systemName } from './text';
-import { Digest, Screen, digest, needsYou, poc2Progress, power } from './view-model';
+import { Digest, Screen, digest, needsYou, poc2Progress, poc3Progress, power } from './view-model';
 import { narrate } from './narrator';
 import { tipFor } from './tips';
 import { download, record } from './telemetry';
@@ -14,17 +15,19 @@ import { download, record } from './telemetry';
 const SURVEY_AFTER_MS = 2 * 60_000;
 const SURVEY_QUESTIONS = ['Did you know what to do?', 'Did it feel worth checking in?', 'Was it fun or funny?'];
 const POC2_QUESTION = 'Could you tell which information was out of date?';
-type LogFilter = 'all' | 'log' | 'events';
+const POC3_QUESTIONS = ['Did you always know which copy you were?', 'Could you tell the copies apart?'];
+type LogFilter = 'all' | 'log' | 'events' | 'family';
 
 const SAVE_KEY = 'forkforward.save';
 const AWAY_FOR_DIGEST_MS = 5 * 60_000;
-const R = 'r1';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean }
+interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false });
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null }
+
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null });
 
 /** How long a confirmation popup stays up (real ms). */
 const TOAST_MS = 8_000;
@@ -51,7 +54,7 @@ export class App {
       this.ui.chooseStart = true; // a new game offers the POC 1 or POC 2 start
     }
     record(this.state, 'session.start', { awayMs: away, newGame: !loaded }, this.now());
-    this.ui.selectedBody = this.state.replicants[0]!.location;
+    this.ui.selectedBody = pov(this.state).location;
     root.addEventListener('click', (e) => this.onClick(e));
     // Tooltips: one floating box, re-resolved from the mouse position so it survives the 1s redraw
     // and works on disabled buttons (which get no mouse events of their own).
@@ -78,12 +81,13 @@ export class App {
     try {
       const raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return null;
-      const s = JSON.parse(raw) as GameState;
-      if (s.version !== SAVE_VERSION) {
+      const s = migrate(JSON.parse(raw) as GameState);
+      if (!s) {
         alert('This save is from an older version of the game and cannot be loaded, so a new game will start.');
         return null;
       }
       s.history ??= [];
+      s.inhabited ??= [s.pov];
       s.stats.droneHours ??= { working: 0, idle: 0 };
       s.framejack ??= null;
       return s;
@@ -169,7 +173,7 @@ export class App {
       }
       case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b as 'keepMining' | 'moveWhenDepleted' });
       case 'setting': {
-        const key = a as 'directivesOn' | 'framejackingOn';
+        const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn';
         this.state.settings[key] = !this.state.settings[key];
         record(this.state, 'setting', { [key]: this.state.settings[key] }, this.now());
         this.save();
@@ -188,14 +192,43 @@ export class App {
       case 'export-telemetry': download(`forkforward-telemetry-${new Date(this.now()).toISOString().slice(0, 10)}.json`, { stats: this.state.stats, settings: this.state.settings, telemetry: this.state.telemetry }); break;
       case 'select': this.ui.selectedBody = a!; break;
       case 'star': this.ui.selectedStar = a!; break;
-      case 'skysurvey': return this.run({ type: 'survey', replicantId: R });
-      case 'salvage': return this.run({ type: 'salvage', replicantId: R });
-      case 'jump': return this.run({ type: 'jump', replicantId: R, systemId: a! });
-      case 'start': this.startNew(a as StartKind); break;
+      case 'skysurvey': return this.run({ type: 'survey', replicantId: this.state.pov });
+      case 'salvage': return this.run({ type: 'salvage', replicantId: this.state.pov });
+      case 'jump': return this.run({ type: 'jump', replicantId: this.state.pov, systemId: a! });
+      case 'start': {
+        if (a === 'poc3') {
+          const name = (this.root.querySelector('#orig-name') as HTMLInputElement | null)?.value.trim() || 'Replicant-1';
+          if (this.ui.interests.length !== 3) { this.toast('Pick three interests first.', false); break; }
+          this.startNew('poc3', { originalName: name.slice(0, 24), interests: [...this.ui.interests] });
+        } else this.startNew(a as StartKind);
+        break;
+      }
+      case 'interest': {
+        const i = this.ui.interests.indexOf(a!);
+        if (i >= 0) this.ui.interests.splice(i, 1);
+        else if (this.ui.interests.length < 3) this.ui.interests.push(a!);
+        // keep the typed name across the redraw
+        this.pendingName = (this.root.querySelector('#orig-name') as HTMLInputElement | null)?.value ?? this.pendingName;
+        break;
+      }
+      case 'switch': {
+        this.step();
+        const from = this.state.pov;
+        if (a === from) break;
+        const since = switchPov(this.state, a!);
+        record(this.state, 'pov.switch', { from, to: a, source: b || 'roster' }, this.now());
+        this.ui.arrived = { rid: a!, since };
+        this.ui.screen = 'bridge';
+        this.ui.selectedBody = pov(this.state).location;
+        this.ui.selectedStar = null;
+        this.save();
+        break;
+      }
+      case 'arrived-close': this.ui.arrived = null; break;
       case 'dismiss': this.ui.digest = null; break;
-      case 'build': return this.run({ type: 'queueBuild', replicantId: R, buildId: a as BuildId, operationId: b || undefined });
-      case 'scan': return this.run({ type: 'scan', replicantId: R, bodyId: a!, level: Number(b) as 1 | 2 });
-      case 'travel': return this.run({ type: 'travel', replicantId: R, bodyId: a! });
+      case 'build': return this.run({ type: 'queueBuild', replicantId: this.state.pov, buildId: a as BuildId, operationId: b || undefined });
+      case 'scan': return this.run({ type: 'scan', replicantId: this.state.pov, bodyId: a!, level: Number(b) as 1 | 2 });
+      case 'travel': return this.run({ type: 'travel', replicantId: this.state.pov, bodyId: a! });
       case 'assign': return this.run({ type: 'assignDrone', droneId: a!, operationId: b === 'none' ? null : b! });
       case 'newgame':
         if (!confirm('Start a new game? This deletes your current save.')) return;
@@ -212,7 +245,7 @@ export class App {
 
   private systemRate(): Record<Resource, number> {
     const total: Record<Resource, number> = { metals: 0, volatiles: 0, rare: 0 };
-    for (const op of this.state.operations.filter((o) => o.systemId === this.state.replicants[0]!.systemId)) {
+    for (const op of this.state.operations.filter((o) => o.systemId === pov(this.state).systemId)) {
       const r = operationRate(this.state, op);
       for (const k of ['metals', 'volatiles', 'rare'] as Resource[]) total[k] += r[k];
     }
@@ -242,7 +275,7 @@ export class App {
   /** "X in progress" text for a command that just succeeded, read from the job it created. */
   private confirmText(cmd: Command): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     const newest = [...s.jobs].reverse();
     const timing = (kind: string) => {
       const j = newest.find((x) => x.payload.kind === kind);
@@ -272,11 +305,13 @@ export class App {
     return `<div class="toast ${t.ok ? 'ok' : 'bad'}" role="status"><span>${t.ok ? '✓' : '!'} ${esc(t.text)}</span>${link} <button class="x" data-act="toast-close" aria-label="Dismiss">×</button></div>`;
   }
 
-  private startNew(start: StartKind): void {
+  private pendingName = '';
+
+  private startNew(start: StartKind, family?: { originalName: string; interests: string[] }): void {
     localStorage.removeItem(SAVE_KEY);
-    this.state = newGame(Math.floor(Math.random() * 2 ** 31), this.now(), start);
+    this.state = newGame(Math.floor(Math.random() * 2 ** 31), this.now(), start, family);
     this.ui = freshUi();
-    this.ui.selectedBody = this.state.replicants[0]!.location;
+    this.ui.selectedBody = pov(this.state).location;
     this.sessionStart = this.now();
     this.step();
     record(this.state, 'session.start', { awayMs: 0, newGame: true, start }, this.now());
@@ -285,7 +320,7 @@ export class App {
 
   /** The system the ship is in (or left from, while in transit). */
   private here(): StarSystem {
-    const r = this.state.replicants[0]!;
+    const r = pov(this.state);
     return this.state.systems.find((x) => x.id === r.systemId)!;
   }
 
@@ -301,23 +336,23 @@ export class App {
 
   render(): void {
     const s = this.state;
-    const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), log: () => this.log() };
+    const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), family: () => this.familyView(), log: () => this.log() };
     if (this.ui.chooseStart) { this.root.innerHTML = this.startChooser(); this.updateTip(); return; }
     this.root.innerHTML =
       this.topBar() +
       (this.ui.flash ? `<div class="flash">${esc(this.ui.flash)}</div>` : '') +
       this.toastView() +
       `<main>${screens[this.ui.screen]()}</main>` +
-      (this.ui.digest ? this.digestView(this.ui.digest) : '');
+      (this.ui.digest ? this.digestView(this.ui.digest) : this.ui.arrived ? this.arrivedView() : '');
     this.updateTip();
     void s;
   }
 
   private topBar(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     const st = r.transit ? r.hold : this.here().stockpile;
-    const cap = cargoCap(r);
+    const cap = r.transit ? cargoCap(r) : systemCap(s, this.here());
     const p = power(s);
     const travel = s.jobs.find((j) => j.payload.kind === 'travel' && j.status === 'running');
     const where = r.transit ? `between stars, bound for ${systemName(s, r.transit.toSystemId)} (${this.remaining(r.transit.arriveAt)})`
@@ -332,9 +367,9 @@ export class App {
       : ` · Framejack ${Math.floor(r.framejackCharge)}/${fjCap} ${this.btn('Engage', 'framejack', '', r.framejackCharge < 1)}`;
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
     return `<header>
-      <div><b>${esc(r.name.toUpperCase())}</b> · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
+      <div><b style="color:${r.color}">● ${esc(r.name.toUpperCase())}</b>${s.replicants.length > 1 ? ` <span class="quiet">(copy ${s.replicants.indexOf(r) + 1} of ${s.replicants.length})</span>` : ''} · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
       <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>`}</div>
-      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('log', 'Log')}</nav>
+      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${tab('log', 'Log')}</nav>
     </header>`;
   }
 
@@ -346,9 +381,10 @@ export class App {
 
   private jobRows(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
-    if (!s.jobs.length) return '<p class="quiet">No jobs running.</p>';
-    const rows = s.jobs.map((j) => {
+    const r = pov(s);
+    const jobs = s.jobs.filter((j) => j.ownerId === r.id);
+    if (!jobs.length) return '<p class="quiet">No jobs running.</p>';
+    const rows = jobs.map((j) => {
       const p = j.payload;
       const what =
         p.kind === 'build' ? `Fabricator · ${BUILD_NAMES[p.buildId]}${p.bodyId ? ` at ${bodyName(s, p.bodyId)}` : ''}` :
@@ -368,8 +404,9 @@ export class App {
   private bridge(): string {
     const s = this.state;
     const recent = this.timeline().slice(0, 8).map((t) => this.timelineLine(t)).join('');
-    const mining = s.drones.filter((d) => d.state === 'mining').length;
-    const r = s.replicants[0]!;
+    const r = pov(s);
+    const myDrones = s.drones.filter((d) => d.ownerId === r.id);
+    const mining = myDrones.filter((d) => d.state === 'mining').length;
     let trip = '';
     if (r.transit) {
       const t = r.transit;
@@ -382,27 +419,44 @@ export class App {
       const g = poc2Progress(s);
       goal = `<p class="goal">POC 2 goal: visit 3 other stars (${Math.min(3, g.visited)}/3) and salvage a derelict (${Math.min(1, g.salvaged)}/1). ${this.btn('Star map', 'screen', 'map')}</p>`;
     }
-    return `${goal}<h2>Needs you</h2>${this.needsList()}${trip}
+    if (s.start === 'poc3') {
+      const g = poc3Progress(s);
+      goal = `<p class="goal">POC 3 goal: build two copies (${Math.min(2, g.copies)}/2), get one to another star (${Math.min(1, g.abroad)}/1), and be all three (${Math.min(3, g.inhabited)}/3). ${this.btn('Family', 'screen', 'family')}</p>`;
+    }
+    const others = s.settings.needsFlagsOn ? s.replicants.filter((x) => x.id !== r.id && needsYou(s, x).length) : [];
+    const flags = others.length ? `<p class="quiet">Other copies have something waiting: ${others.map((x) => this.btn(`● ${x.name}`, 'switch', `${x.id}|flag`)).join(' ')}</p>` : '';
+    return `${goal}<h2>Needs you</h2>${this.needsList()}${flags}${trip}
       <h2>Jobs</h2>${this.jobRows()}
-      <p>Drones: ${s.drones.length}/${maxDrones(r)}, ${mining} mining · Operations: ${s.operations.length}</p>
+      <p>Drones: ${myDrones.length}/${maxDrones(r)}, ${mining} mining · Operations here: ${s.operations.filter((o) => o.systemId === r.systemId).length}</p>
       <h2>Recent</h2>${recent ? `<ul class="log">${recent}</ul>` : '<p class="quiet">Nothing yet.</p>'}
       ${this.surveyView()}`;
   }
 
-  private timeline(filter: LogFilter = 'all'): { time: number; text: string; kind: 'log' | 'event' }[] {
-    const items: { time: number; text: string; kind: 'log' | 'event' }[] = [];
-    if (filter !== 'events') for (const l of this.state.log) items.push({ time: l.time, text: l.text, kind: 'log' });
-    if (filter !== 'log') for (const e of this.state.history) { const t = eventText(this.state, e); if (t) items.push({ time: e.time, text: t, kind: 'event' }); }
+  /** This copy's journal and events; 'family' shows every copy's, each signed. */
+  private timeline(filter: LogFilter = 'all'): TimelineItem[] {
+    const s = this.state;
+    const me = s.pov;
+    const all = filter === 'family';
+    const items: TimelineItem[] = [];
+    if (filter !== 'events') for (const l of s.log) if (all || l.rid === me) items.push({ time: l.time, text: l.text, kind: 'log', rid: l.rid });
+    if (filter !== 'log') for (const e of s.history) {
+      const owner = eventOwner(s, e) ?? 'r1';
+      if (!all && owner !== me) continue;
+      const t = eventText(s, e);
+      if (t) items.push({ time: e.time, text: t, kind: 'event', rid: owner });
+    }
     return items.sort((a, b) => b.time - a.time);
   }
 
-  private timelineLine(t: { time: number; text: string; kind: 'log' | 'event' }): string {
-    return `<li class="${t.kind}"><span class="quiet">${formatGameDate(t.time)}</span> ${esc(t.text)}</li>`;
+  private timelineLine(t: TimelineItem): string {
+    const who = this.state.replicants.find((r) => r.id === t.rid);
+    const sign = who && t.kind === 'log' && this.state.replicants.length > 1 ? ` <span class="sign" style="color:${who.color}">— ${esc(who.name)}</span>` : '';
+    return `<li class="${t.kind}"><span class="quiet">${formatGameDate(t.time)}</span> ${esc(t.text)}${sign}</li>`;
   }
 
   private surveyView(): string {
     if (this.ui.surveyDone || this.ui.digest || this.now() - this.sessionStart < SURVEY_AFTER_MS) return '';
-    const qs = this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
+    const qs = this.state.start === 'poc3' ? [...SURVEY_QUESTIONS, ...POC3_QUESTIONS] : this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
     const rows = qs.map((q, i) => `<div>${esc(q)} ${[1, 2, 3, 4, 5].map((v) => `<button class="${this.ui.survey[i] === v ? 'on' : ''}" data-act="survey" data-arg="${i}|${v}">${v}</button>`).join('')}</div>`).join('');
     return `<div class="survey"><h3>Quick check-in survey (1 = no, 5 = very)</h3>${rows}
       <textarea id="survey-note" rows="2" placeholder="Anything else? (optional)"></textarea>
@@ -410,7 +464,7 @@ export class App {
   }
 
   private ship(): string {
-    const r = this.state.replicants[0]!;
+    const r = pov(this.state);
     const c = r.components;
     const row = (name: string, lvl: number, now: string, next: BuildId | null, nextText: string) =>
       `<tr><td>${name}</td><td class="num">${lvl}</td><td>${now}</td><td>${next ? nextText : '<span class="quiet">max for POC 1</span>'}</td>
@@ -418,7 +472,8 @@ export class App {
     const pick = <T>(lvl: number, list: T[]): T | null => list[lvl - 1] ?? null;
     const copyNext: BuildId | null = (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage] ?? null;
     const copyQueued = this.state.jobs.filter((j) => j.payload.kind === 'build' && j.payload.buildId.startsWith('copy')).length;
-    const stageName = ['not started', 'hull built', 'systems installed', 'complete'][r.copyStage];
+    const stageName = ['not started', 'hull built', 'systems installed'][r.copyStage];
+    const kids = this.state.replicants.filter((x) => x.parentId === r.id).map((x) => x.name);
     return `<h2>Ship</h2><table>
       <tr><th>Component</th><th class="num">Lvl</th><th>Now</th><th>Next level</th><th>Cost</th><th></th></tr>
       ${row('Reactor', c.reactor, `${[6, 10, 15][c.reactor - 1]} power`, pick(c.reactor, ['reactor2', 'reactor3'] as BuildId[]), `${[10, 15][c.reactor - 1]} power`)}
@@ -433,13 +488,13 @@ export class App {
     <p>${this.btn(`Build general drone (${costText('generalDrone')})`, 'build', 'generalDrone')}
        ${this.btn(`Build extractor drone (${costText('extractorDrone')})`, 'build', 'extractorDrone')}</p>
     <h2>Replication</h2>
-    <p>Copy: ${stageName}. Needs Fabricator 2. Hull ${costText('copyHull')} · Systems ${costText('copySystems')} · Imprint ${costText('copyImprint')}</p>
+    <p>${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. Needs Fabricator 2. A new copy starts with Sensors 2, Drive 2, one drone and a copy of what you know. Hull ${costText('copyHull')} · Systems ${costText('copySystems')} · Imprint ${costText('copyImprint')}</p>
     <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>`;
   }
 
   private system(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     if (r.transit) return `<h2>Between stars</h2><p>Bound for ${esc(systemName(s, r.transit.toSystemId))}, arriving in ${this.remaining(r.transit.arriveAt)}. Nothing out here but me and the hold.</p>`;
     const sys = this.here();
     const dist = { near: 'near', mid: 'mid', far: 'far', veryFar: 'v. far' };
@@ -472,7 +527,7 @@ export class App {
 
   private bodyPanel(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     if (r.transit) return '';
     const b = this.here().bodies.find((x) => x.id === this.ui.selectedBody);
     if (!b) return '';
@@ -494,7 +549,7 @@ export class App {
 
   private dronePanel(): string {
     const s = this.state;
-    const sysId = s.replicants[0]!.systemId;
+    const sysId = pov(s).systemId;
     const drones = s.drones.filter((d) => d.systemId === sysId);
     const elsewhere = s.drones.length - drones.length;
     if (!drones.length) return elsewhere ? `<p class="quiet">${elsewhere} drone(s) are working in other systems.</p>` : '';
@@ -505,8 +560,11 @@ export class App {
       const dir = d.directive === 'moveWhenDepleted'
         ? this.btn('move when empty', 'directive', `${d.id}|keepMining`)
         : this.btn('stay put', 'directive', `${d.id}|moveWhenDepleted`);
-      return `<tr><td>${d.id}</td><td>${d.kind}</td><td>${where}</td><td class="${d.state === 'unpowered' || d.state === 'idle' ? 'warn' : ''}">${d.state}</td>
-        <td>${dir}</td><td>${targets} ${op ? this.btn('Unassign', 'assign', `${d.id}|none`) : ''}</td></tr>`;
+      const owner = s.replicants.find((x) => x.id === d.ownerId)!;
+      const mine = owner.id === s.pov;
+      const tag = s.replicants.length > 1 ? ` <span style="color:${owner.color}">●</span>` : '';
+      return `<tr><td>${d.id}${tag}</td><td>${d.kind}</td><td>${where}</td><td class="${d.state === 'unpowered' || d.state === 'idle' ? 'warn' : ''}">${d.state}</td>
+        ${mine ? `<td>${dir}</td><td>${targets} ${op ? this.btn('Unassign', 'assign', `${d.id}|none`) : ''}</td>` : `<td colspan="2" class="quiet">${esc(owner.name)}'s drone: switch to ${esc(owner.name)} to give it orders</td>`}</tr>`;
     });
     return `<h3>Drones</h3><table><tr><th>Drone</th><th>Kind</th><th>At</th><th>State</th><th>Directive</th><th>Send to</th></tr>${rows.join('')}</table>
       ${elsewhere ? `<p class="quiet">${elsewhere} more drone(s) are working in other systems. Idle drones ride along on interstellar trips.</p>` : '<p class="quiet">Idle (unassigned) drones ride along on interstellar trips.</p>'}
@@ -518,13 +576,64 @@ export class App {
   private startChooser(): string {
     return `<div class="start"><h2>New game</h2>
       <div class="choice"><h3>POC 1 start</h3><p>One probe, one drone, an untouched home system. Build up from nothing toward the first copy.</p>${this.btn('Start from scratch', 'start', 'poc1')}</div>
+      <div class="choice"><h3>POC 3 start: copies</h3><p>The developed home with Drive 2 and enough stock for a copy right away. Name the original and pick three interests; copies take their nicknames from them. Goal: build two copies, get one to another star, and be all three.</p>
+        <p>Name: <input id="orig-name" maxlength="24" value="${esc(this.pendingName || 'Replicant-1')}" /></p>
+        <p>Interests (${this.ui.interests.length}/3): ${Object.keys(INTERESTS).map((i) => `<button class="${this.ui.interests.includes(i) ? 'on' : ''}" data-act="interest" data-arg="${i}">${i}</button>`).join(' ')}</p>
+        ${this.btn('Start with copies', 'start', 'poc3', this.ui.interests.length !== 3)}</div>
       <div class="choice"><h3>POC 2 start: exploration</h3><p>The home system is already developed (three powered operations, Fabricator 2, Sensors 2, Cargo 2, four drones) and old sky data hints at a derelict probe out there. Goal: visit three other stars and salvage a derelict.</p>${this.btn('Start at the edge of the system', 'start', 'poc2')}</div>
     </div>`;
   }
 
+  private familyView(): string {
+    const s = this.state;
+    const me = pov(s);
+    const now = s.clock.simTimeMs;
+    const rows = s.replicants.map((r) => {
+      const self = r.id === me.id;
+      const mem = me.memory[r.id];
+      const parent = s.replicants.find((x) => x.id === r.parentId);
+      let where: string;
+      let doing: string;
+      if (self) { where = r.transit ? `between stars, bound for ${systemName(s, r.transit.toSystemId)}` : `${bodyName(s, r.location)}, ${systemName(s, r.systemId)}`; doing = `you are here · ${doingTextLocal(s, r)}`; }
+      else if (mem) {
+        const live = mem.asOf >= now;
+        where = `${mem.bodyId ? `${bodyName(s, mem.bodyId)}, ` : ''}${systemName(s, mem.systemId)}`;
+        doing = `${mem.doing} <span class="age">${live ? '(in sight now)' : formatAge(mem.asOf, now)}</span>`;
+      } else { where = '<span class="quiet">unknown</span>'; doing = '<span class="quiet">never met</span>'; }
+      const flag = !self && s.settings.needsFlagsOn && needsYou(s, r).length ? `<span class="warn" title="">● needs you</span>` : '';
+      return `<tr class="${self ? 'sel' : ''}"><td><b style="color:${r.color}">● ${esc(r.name)}</b>${r.generation ? ` <span class="quiet">gen ${r.generation}</span>` : ' <span class="quiet">original</span>'}</td>
+        <td>${parent ? esc(parent.name) : '-'}</td><td>${self ? esc(where) : where}</td><td>${doing}</td><td class="quiet">${esc(r.quirk)}</td><td>${flag}</td>
+        <td>${self ? '<span class="quiet">current</span>' : this.btn(`Switch to ${r.name}`, 'switch', `${r.id}|roster`)}</td></tr>`;
+    });
+    const hint = s.replicants.length === 1 ? '<p class="quiet">Just you so far. Build a copy on the Ship screen (three stages, needs Fabricator 2).</p>' : '';
+    return `<h2>Family</h2>
+      <p class="quiet">You are one copy at a time. Where the others are and what they are doing is what ${esc(me.name)} saw when you last shared a system, with its age. Switching is instant and free.</p>${hint}
+      <table><tr><th>Copy</th><th>Parent</th><th>Where (last known)</th><th>Doing</th><th>Quirk</th><th></th><th></th></tr>${rows.join('')}</table>`;
+  }
+
+  /** "Since you were last here" for the copy the player just switched into. */
+  private arrivedView(): string {
+    const s = this.state;
+    const a = this.ui.arrived!;
+    const r = s.replicants.find((x) => x.id === a.rid);
+    if (!r) return '';
+    const evs = s.history.filter((e) => e.time > a.since && eventOwner(s, e) === r.id).map((e) => eventText(s, e)).filter(Boolean) as string[];
+    const logs = s.log.filter((l) => l.rid === r.id && l.time > a.since).slice(-3);
+    const needs = needsYou(s, r);
+    const st = r.transit ? null : s.systems.find((x) => x.id === r.systemId)!.stockpile;
+    return `<div class="overlay"><div class="digest" style="border-color:${r.color}">
+      <h2 style="color:${r.color}">You are now ${esc(r.name)}</h2>
+      <p class="quiet">${a.since === r.bornAt && !(s.inhabited ?? []).slice(0, -1).includes(r.id) ? 'First time in this copy.' : `Last here ${formatAge(a.since, s.clock.simTimeMs).replace('as of ', '')}`} · quirk: ${esc(r.quirk)}</p>
+      <p>${r.transit ? `Between stars, bound for ${esc(systemName(s, r.transit.toSystemId))}, arriving in ${this.remaining(r.transit.arriveAt)}.` : `At ${esc(bodyName(s, r.location))}, ${esc(systemName(s, r.systemId))}. Stockpile here: ${Math.floor(st!.metals)}M ${Math.floor(st!.volatiles)}V ${Math.floor(st!.rare)}R.`}</p>
+      <h3>Since you were last here</h3>${evs.length ? `<ul>${evs.slice(-8).map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : '<p class="quiet">Nothing finished.</p>'}
+      ${logs.length ? `<h3>From ${esc(r.name)}'s log</h3><ul class="log">${logs.map((l) => `<li class="log">${esc(l.text)}</li>`).join('')}</ul>` : ''}
+      <h3>Needs you</h3>${needs.length ? `<ul class="needs">${needs.map((n) => `<li>! ${esc(n.text)}</li>`).join('')}</ul>` : '<p class="quiet">Nothing.</p>'}
+      <p>${this.btn('Continue', 'arrived-close')}</p></div></div>`;
+  }
+
   private starMap(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     const now = s.clock.simTimeMs;
     const pos = shipPosition(s, r);
     const range = surveyRange(r);
@@ -552,7 +661,7 @@ export class App {
     const svg = `<svg viewBox="-21 -21 42 42" role="img" aria-label="Star map">
       ${[5, 10, 15, 20].map((ly) => `<circle cx="0" cy="0" r="${ly}" fill="none" stroke="#21262d" stroke-width="0.05"/>`).join('')}
       <circle cx="${pos.x}" cy="${pos.y}" r="${range}" fill="#58a6ff" fill-opacity="0.04" stroke="#58a6ff" stroke-opacity="0.5" stroke-width="0.06" stroke-dasharray="0.4 0.3"/>
-      ${path}${dots}
+      ${path}${dots}${this.copyMarkers()}
       <polygon points="${pos.x},${pos.y - 0.7} ${pos.x - 0.45},${pos.y + 0.35} ${pos.x + 0.45},${pos.y + 0.35}" fill="none" stroke="#3fb950" stroke-width="0.12"/>
     </svg>`;
     const surveying = s.jobs.some((j) => j.payload.kind === 'survey');
@@ -566,9 +675,23 @@ export class App {
       ${this.starTable()}`;
   }
 
+  /** Other copies at their last known positions (as this copy remembers them), faded by age. */
+  private copyMarkers(): string {
+    const s = this.state;
+    const me = pov(s);
+    const now = s.clock.simTimeMs;
+    return s.replicants.filter((r) => r.id !== me.id && me.memory[r.id]).map((r, i) => {
+      const m = me.memory[r.id]!;
+      const sys = s.systems.find((x) => x.id === m.systemId)!;
+      const op = Math.max(0.3, 1 - (now - m.asOf) / YEAR_MS / 30);
+      const dx = 0.7 + (i % 3) * 0.55;
+      return `<g opacity="${op.toFixed(2)}"><circle cx="${sys.x - dx}" cy="${sys.y + 0.6}" r="0.32" fill="${r.color}"/><text x="${sys.x - dx - 0.2}" y="${sys.y + 1.6}" font-size="0.6" fill="${r.color}">${esc(r.name)}</text></g>`;
+    }).join('');
+  }
+
   private starPanel(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     const sys = s.systems.find((x) => x.id === this.ui.selectedStar);
     if (!sys) return '<p class="quiet">Click a star to see what you know about it.</p>';
     const here = !r.transit && r.systemId === sys.id;
@@ -594,7 +717,7 @@ export class App {
       if (r.components.drive < 2) lines.push(`<p class="quiet">Interstellar travel needs Drive 2 (Ship screen).</p>${this.btn('Travel: needs Drive 2', 'jump', sys.id, true)}`);
       else {
         lines.push(`<p>Trip: ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years) · fuel ${fuel} volatiles${!r.transit && stock < fuel ? ` <span class="warn">(have ${Math.floor(stock)})</span>` : ''}</p>`);
-        lines.push(`<p class="quiet">The ship takes what fits in its hold (${cargoCap(r)} of each) and idle drones. Operations without a reactor stop when you leave.</p>`);
+        lines.push(`<p class="quiet">The ship takes what fits in its hold (${cargoCap(r)} of each; half the stockpile at most if another copy stays here) and its idle drones. Operations without a reactor stop when you leave.</p>`);
         const busy = s.jobs.some((j) => j.payload.kind !== 'droneTravel');
         const why = r.transit ? 'between stars' : busy ? 'finish current jobs first' : stock < fuel ? 'not enough fuel' : '';
         lines.push(this.btn(why ? `Travel: ${why}` : `Travel to ${sys.name}`, 'jump', sys.id, !!why));
@@ -605,7 +728,7 @@ export class App {
 
   private starTable(): string {
     const s = this.state;
-    const r = s.replicants[0]!;
+    const r = pov(s);
     const from = r.transit ? shipPosition(s, r) : this.here();
     const now = s.clock.simTimeMs;
     const rows = s.systems
@@ -629,18 +752,19 @@ export class App {
     const st = this.state.settings;
     const dh = this.state.stats.droneHours;
     const idlePct = dh.working + dh.idle > 0 ? Math.round((100 * dh.idle) / (dh.working + dh.idle)) : 0;
-    return `<h2>Log</h2><p>${fb('all', 'All')}${fb('log', 'Log entries only')}${fb('events', 'Events only')}</p>
+    return `<h2>Log</h2><p>${fb('all', 'This copy')}${fb('log', 'Journal only')}${fb('events', 'Events only')}${this.state.replicants.length > 1 ? fb('family', 'All copies') : ''}</p>
       ${lines ? `<ul class="log">${lines}</ul>` : '<p class="quiet">Nothing yet.</p>'}
       <h2>Settings</h2>
       <p>Mode: ${this.btn(st.directivesOn ? 'Keep busy (directives on)' : 'Wait for me (directives off)', 'setting', 'directivesOn')}
-         Framejacking: ${this.btn(st.framejackingOn ? 'On' : 'Off', 'setting', 'framejackingOn')}</p>
+         Framejacking: ${this.btn(st.framejackingOn ? 'On' : 'Off', 'setting', 'framejackingOn')}
+         Needs flags for other copies: ${this.btn(st.needsFlagsOn ? 'On' : 'Off', 'setting', 'needsFlagsOn')}</p>
       <p class="quiet">Drone idle time so far: ${idlePct}% · Lost to full hold: ${(['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `${Math.round(this.state.stats.lostToCap[k])}${k[0]!.toUpperCase()}`).join(' ')}</p>
       <p>${this.btn('Export save', 'export-save')} ${this.btn('Export telemetry', 'export-telemetry')} ${this.btn('New game', 'newgame')}</p>`;
   }
 
   private digestView(d: Digest): string {
     const gained = (['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `${d.gained[k] >= 0 ? '+' : ''}${Math.floor(d.gained[k])} ${k}`).join(' · ');
-    const lost = !this.state.replicants[0]!.transit && (['metals', 'volatiles', 'rare'] as Resource[]).some((k) => this.here().stockpile[k] >= cargoCap(this.state.replicants[0]!));
+    const lost = !pov(this.state).transit && (['metals', 'volatiles', 'rare'] as Resource[]).some((k) => this.here().stockpile[k] >= systemCap(this.state, this.here()));
     const finished = d.finished.map((e) => eventText(this.state, e)).filter(Boolean) as string[];
     return `<div class="overlay"><div class="digest">
       <h2>While you were out</h2>

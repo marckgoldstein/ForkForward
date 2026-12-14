@@ -45,3 +45,6 @@ textarea { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid
 .toast.bad { background: #3d1d1d; border-color: #f85149; }
 .toast button.x { border: none; background: none; color: #8b949e; padding: 0 4px; }
 .tip { position: fixed; display: none; max-width: 380px; padding: 8px 10px; background: #161b22; border: 1px solid #58a6ff; border-radius: 6px; color: #e6edf3; font-size: 13px; line-height: 1.45; white-space: pre-line; pointer-events: none; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+.sign { font-size: 12px; }
+input { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 1px 6px; }
+.choice button.on { border-color: #58a6ff; color: #58a6ff; }

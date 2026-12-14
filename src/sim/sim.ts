@@ -12,6 +12,7 @@ import {
   TRAVEL_TIME,
   YEAR_MS,
 } from './config';
+import { makeCopy, pov, updateMemories } from './family';
 import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
 import { offlineSimMs } from './clock';
 import { SimEvent } from './events';
@@ -68,8 +69,8 @@ export function parkedIn(state: GameState, systemId: string): Replicant | undefi
 
 /** Stockpile cap for a system: the hold of the replicant there, or of the last one to leave. */
 export function systemCap(state: GameState, sys: StarSystem): number {
-  const owner = parkedIn(state, sys.id);
-  return owner ? cargoCap(owner) : sys.storageCap ?? 0;
+  const here = state.replicants.filter((r) => !r.transit && r.systemId === sys.id);
+  return here.length ? Math.max(...here.map(cargoCap)) : sys.storageCap ?? 0;
 }
 
 /** Add resources to a system's stockpile up to its cap; the rest is lost and counted. */
@@ -185,7 +186,7 @@ function mine(state: GameState, dtMs: number, events: SimEvent[]): void {
       sys.stockpile[res] += kept;
       state.stats.lostToCap[res] += gained[res] - kept;
       if (!wasFull && sys.stockpile[res] >= cap) {
-        events.push({ time: state.clock.simTimeMs, type: 'hold.full', resource: res });
+        events.push({ time: state.clock.simTimeMs, type: 'hold.full', systemId: sys.id, resource: res });
       }
     }
   }
@@ -241,7 +242,7 @@ function startQueued(state: GameState, events: SimEvent[]): void {
       job.startsAt = state.clock.simTimeMs;
       job.endsAt = state.clock.simTimeMs + duration;
       if (kind === 'travel') r.location = null;
-      events.push({ time: state.clock.simTimeMs, type: 'job.started', jobId: job.id, kind, ...(job.payload.kind === 'build' ? { buildId: job.payload.buildId } : {}) });
+      events.push({ time: state.clock.simTimeMs, type: 'job.started', replicantId: r.id, jobId: job.id, kind, ...(job.payload.kind === 'build' ? { buildId: job.payload.buildId } : {}) });
     }
   }
 }
@@ -256,7 +257,7 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
   switch (p.kind) {
     case 'survey': {
       const res = skySurvey(state, r);
-      events.push({ time: t, type: 'survey.finished', ...res });
+      events.push({ time: t, type: 'survey.finished', replicantId: r.id, ...res });
       break;
     }
     case 'salvage': {
@@ -267,16 +268,16 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
         d.goneBy = 'salvaged';
         deposit(state, sys, { metals: d.metals, rare: d.rare });
       }
-      events.push({ time: t, type: 'salvage.finished', systemId: sys.id, metals: found ? d!.metals : 0, rare: found ? d!.rare : 0, found });
+      events.push({ time: t, type: 'salvage.finished', replicantId: r.id, systemId: sys.id, metals: found ? d!.metals : 0, rare: found ? d!.rare : 0, found });
       break;
     }
     case 'travel':
       r.location = p.toBodyId;
-      events.push({ time: t, type: 'travel.finished', bodyId: p.toBodyId });
+      events.push({ time: t, type: 'travel.finished', replicantId: r.id, bodyId: p.toBodyId });
       break;
     case 'scan':
       body(sys, p.bodyId).scanLevel = Math.max(body(sys, p.bodyId).scanLevel, p.level) as 0 | 1 | 2;
-      events.push({ time: t, type: 'scan.finished', bodyId: p.bodyId, level: p.level });
+      events.push({ time: t, type: 'scan.finished', replicantId: r.id, bodyId: p.bodyId, level: p.level });
       break;
     case 'droneTravel': {
       const d = state.drones.find((x) => x.id === p.droneId);
@@ -288,8 +289,11 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
     }
     case 'build':
       applyBuild(state, r, p.buildId, p.bodyId, p.operationId);
-      events.push({ time: t, type: 'build.finished', buildId: p.buildId, bodyId: p.bodyId });
-      if (p.buildId === 'copyImprint') events.push({ time: t, type: 'copy.finished', replicantId: r.id });
+      events.push({ time: t, type: 'build.finished', replicantId: r.id, buildId: p.buildId, bodyId: p.bodyId });
+      if (p.buildId === 'copyImprint') {
+        const child = makeCopy(state, r);
+        events.push({ time: t, type: 'copy.finished', replicantId: r.id, childId: child.id });
+      }
       break;
   }
 }
@@ -331,7 +335,7 @@ function applyBuild(state: GameState, r: Replicant, id: keyof typeof BUILDS, bod
     case 'drive2': case 'drive3': c.drive += 1; break;
     case 'copyHull': r.copyStage = 1; break;
     case 'copySystems': r.copyStage = 2; break;
-    case 'copyImprint': r.copyStage = 3; break;
+    case 'copyImprint': break; // the copy itself is made in finish()
   }
 }
 
@@ -356,6 +360,7 @@ function arrive(state: GameState, r: Replicant, toSystemId: string, events: SimE
   events.push({
     time: now,
     type: 'jump.finished',
+    replicantId: r.id,
     systemId: sys.id,
     ageYears: old ? (now - old.asOf) / YEAR_MS : null,
     notes,
@@ -389,6 +394,7 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
     for (const job of running.filter((j) => j.endsAt <= segEnd).sort((a, b) => a.endsAt - b.endsAt || a.id.localeCompare(b.id))) {
       finish(state, job, events);
     }
+    if (state.replicants.length > 1) updateMemories(state);
   }
   return events;
 }
@@ -451,7 +457,7 @@ export function catchUp(state: GameState, nowReal: number): SimEvent[] {
 
 /** Spend one framejack charge: the local clock runs faster for FRAMEJACK.durationMs of real time. */
 export function startFramejack(state: GameState, nowReal: number): SimEvent[] {
-  const r = state.replicants[0]!;
+  const r = pov(state);
   if (!state.settings.framejackingOn || r.framejackCharge < 1 || state.framejack) return [];
   r.framejackCharge -= 1;
   state.framejack = { startReal: nowReal, endReal: nowReal + FRAMEJACK.durationMs };

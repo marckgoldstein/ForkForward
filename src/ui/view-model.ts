@@ -1,20 +1,21 @@
 import { Resource } from '../sim/config';
 import { SimEvent } from '../sim/events';
-import { cargoCap, shipPower, shipSpare } from '../sim/sim';
+import { shipPower, shipSpare, systemCap } from '../sim/sim';
 import { GameState } from '../sim/state';
 import { bodyName } from './text';
 import { presentDerelict } from '../sim/galaxy';
+import { pov } from '../sim/family';
+import { Replicant } from '../sim/state';
 
 export interface NeedsYou { text: string; action?: { label: string; screen: Screen; select?: string } }
-export type Screen = 'bridge' | 'ship' | 'system' | 'map' | 'log';
+export type Screen = 'bridge' | 'ship' | 'system' | 'map' | 'family' | 'log';
 
 /** Things the player should act on, shown at the top of the bridge and the digest. */
-export function needsYou(state: GameState): NeedsYou[] {
-  const r = state.replicants[0]!;
+export function needsYou(state: GameState, r: Replicant = pov(state)): NeedsYou[] {
   const sys = state.systems.find((x) => x.id === r.systemId)!;
   const out: NeedsYou[] = [];
   if (r.transit) return out; // nothing to do between stars but wait
-  const cap = cargoCap(r);
+  const cap = systemCap(state, sys);
   for (const op of state.operations.filter((o) => o.systemId === sys.id)) {
     const unpowered = state.drones.filter((d) => d.operationId === op.id && d.state === 'unpowered').length;
     if (unpowered) out.push({ text: `${bodyName(state, op.bodyId)} operation: ${unpowered} drone(s) without power`, action: { label: 'Go there', screen: 'system', select: op.bodyId } });
@@ -22,23 +23,26 @@ export function needsYou(state: GameState): NeedsYou[] {
       out.push({ text: `${bodyName(state, op.bodyId)} operation will stop if you leave (no reactor)`, action: { label: 'Build reactor', screen: 'system', select: op.bodyId } });
     }
   }
-  const idle = state.drones.filter((d) => d.state === 'idle' && d.systemId === sys.id);
+  const idle = state.drones.filter((d) => d.state === 'idle' && d.systemId === sys.id && d.ownerId === r.id);
   if (idle.length) out.push({ text: `${idle.length} drone(s) idle`, action: { label: 'Assign', screen: 'system' } });
   for (const res of ['metals', 'volatiles', 'rare'] as Resource[]) {
     if (sys.stockpile[res] >= cap) out.push({ text: `Cargo hold full of ${res}; more is being lost`, action: { label: 'Upgrade hold', screen: 'ship' } });
   }
-  if (presentDerelict(state, sys.id) && !state.jobs.some((j) => j.payload.kind === 'salvage')) out.push({ text: 'A derelict probe is drifting here', action: { label: 'Salvage', screen: 'system' } });
-  if (!state.jobs.some((j) => j.payload.kind === 'build')) out.push({ text: 'Fabricator is idle', action: { label: 'Ship', screen: 'ship' } });
+  if (presentDerelict(state, sys.id) && !state.jobs.some((j) => j.payload.kind === 'salvage' && j.ownerId === r.id)) out.push({ text: 'A derelict probe is drifting here', action: { label: 'Salvage', screen: 'system' } });
+  if (!state.jobs.some((j) => j.payload.kind === 'build' && j.ownerId === r.id)) out.push({ text: 'Fabricator is idle', action: { label: 'Ship', screen: 'ship' } });
   if (state.start === 'poc2') {
     const p = poc2Progress(state);
     if (p.visited >= 3 && p.salvaged >= 1) out.push({ text: 'POC 2 goal reached: three new stars visited and a derelict salvaged. Thank you for testing!' });
   }
-  if (r.copyStage >= 3) out.push({ text: 'The first copy is complete. POC 1 is done: thank you for testing!' });
+  if (state.start === 'poc1' && state.replicants.length > 1) out.push({ text: 'The first copy is complete. POC 1 is done: thank you for testing!' });
+  if (state.start === 'poc3') {
+    const p = poc3Progress(state);
+    if (p.copies >= 2 && p.abroad >= 1 && p.inhabited >= 3) out.push({ text: 'POC 3 goal reached: two copies built, one at another star, and you have been all three. Thank you for testing!' });
+  }
   return out;
 }
 
-export function power(state: GameState): { used: number; total: number } {
-  const r = state.replicants[0]!;
+export function power(state: GameState, r: Replicant = pov(state)): { used: number; total: number } {
   const total = shipPower(r);
   const jobsUsed = total - shipSpare(state, r);
   // Drones powered by the ship: those mining at the ship's body beyond what local reactors cover.
@@ -70,8 +74,18 @@ export function digest(before: GameState, after: GameState, events: SimEvent[], 
 
 /** POC 2 goal: visit three other stars and salvage a derelict. */
 export function poc2Progress(state: GameState): { visited: number; salvaged: number } {
-  const r = state.replicants[0]!;
+  const r = pov(state);
   const known = state.knowledge[r.id] ?? {};
   const visited = state.systems.filter((x) => x.id !== 's1' && (known[x.id]?.level === 'visited' || (!r.transit && r.systemId === x.id))).length;
   return { visited, salvaged: state.galaxy.derelicts.filter((d) => d.goneBy === 'salvaged').length };
+}
+
+/** POC 3 goal: two copies built, one of them at another star, and the player has been all three. */
+export function poc3Progress(state: GameState): { copies: number; abroad: number; inhabited: number } {
+  const copies = state.replicants.filter((r) => r.parentId !== null);
+  return {
+    copies: copies.length,
+    abroad: copies.filter((r) => r.transit || r.systemId !== 's1').length,
+    inhabited: (state.inhabited ?? ['r1']).length,
+  };
 }

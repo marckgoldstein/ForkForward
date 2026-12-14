@@ -1,9 +1,10 @@
-import { BodyType, BuildId, COMPONENTS, POC2_START, Resource, START } from './config';
+import { BodyType, BuildId, COMPONENTS, POC2_START, POC3_START, Resource, START } from './config';
+import { CopyMemory, DEFAULT_FAMILY } from './family';
 import { applyDueChanges, generateGalaxy, skySurvey, StarKnowledge, Derelict, GalaxyChange, StarType } from './galaxy';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
 
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
 export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
@@ -59,6 +60,16 @@ export interface Replicant {
   transit: { fromSystemId: string; toSystemId: string; departAt: number; arriveAt: number } | null;
   /** What the ship carries between stars. */
   hold: Record<Resource, number>;
+  /** POC 3 identity: how the player tells copies apart. */
+  color: string;
+  quirk: string;
+  parentId: string | null;
+  generation: number;
+  bornAt: number;
+  /** Sim time the player last left this copy (for the "since you were last here" summary). */
+  lastInhabitedAt: number;
+  /** What this copy remembers of each other copy. */
+  memory: Record<string, CopyMemory>;
 }
 
 export interface Operation {
@@ -103,15 +114,21 @@ export interface Job {
   payload: JobPayload;
 }
 
-export type StartKind = 'poc1' | 'poc2';
+export type StartKind = 'poc1' | 'poc2' | 'poc3';
+export interface Family { originalName: string; interests: string[] }
 
 export interface GameState {
   version: number;
   start: StartKind;
+  /** The copy the player is inhabiting. */
+  pov: string;
+  /** Every copy the player has inhabited at least once. */
+  inhabited?: string[];
+  family: Family;
   seed: number;
   rngState: number;
   clock: { startedAtReal: number; simTimeMs: number; lastSeenReal: number };
-  settings: { directivesOn: boolean; framejackingOn: boolean };
+  settings: { directivesOn: boolean; framejackingOn: boolean; needsFlagsOn?: boolean };
   replicants: Replicant[];
   systems: StarSystem[];
   operations: Operation[];
@@ -124,9 +141,10 @@ export interface GameState {
   framejack: { startReal: number; endReal: number } | null;
   /** Recent simulation events, newest last, capped (see HISTORY_LIMIT). */
   history: SimEvent[];
-  log: { time: number; entryId: number; text: string }[];
-  /** Log bookkeeping: when each entry last fired, and how long conditions have held. */
-  narrator?: { fired: Record<number, number>; since: Record<string, number> };
+  /** Each copy's journal; rid says whose line it is. */
+  log: { time: number; entryId: number; text: string; rid: string }[];
+  /** Log bookkeeping per copy: when each entry last fired, and how long conditions have held. */
+  narrators?: Record<string, { fired: Record<number, number>; since: Record<string, number> }>;
   telemetry: { time: number; kind: string; data: Record<string, unknown> }[];
   /** The changing galaxy: derelicts and each system's seeded timeline (applied up to `next`). */
   galaxy: { derelicts: Derelict[]; changes: GalaxyChange[]; next: number };
@@ -143,7 +161,7 @@ const BODY_TEMPLATES: { name: string; type: BodyType; distance: Distance }[] = [
   { name: 'Far dwarf', type: 'dwarf', distance: 'veryFar' },
 ];
 
-export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'): GameState {
+export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1', family: Family = DEFAULT_FAMILY): GameState {
   let rng = seed >>> 0;
   const roll = (): number => {
     const [v, n] = nextRandom(rng);
@@ -181,14 +199,17 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
   const state: GameState = {
     version: SAVE_VERSION,
     start,
+    pov: 'r1',
+    inhabited: ['r1'],
+    family: { originalName: family.originalName, interests: [...family.interests] },
     seed,
     rngState: rng,
     clock: { startedAtReal: nowReal, simTimeMs: 0, lastSeenReal: nowReal },
-    settings: { directivesOn: true, framejackingOn: true },
+    settings: { directivesOn: true, framejackingOn: true, needsFlagsOn: true },
     replicants: [
       {
         id: 'r1',
-        name: 'Replicant-1',
+        name: family.originalName,
         systemId: 's1',
         location: 'b1',
         components: { reactor: 1, droneBay: 1, fabricator: 1, sensors: 1, cargo: 1, computer: 1, drive: 1 },
@@ -196,6 +217,13 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
         copyStage: 0,
         transit: null,
         hold: { metals: 0, volatiles: 0, rare: 0 },
+        color: '#58a6ff',
+        quirk: 'the original; still reads the manual',
+        parentId: null,
+        generation: 0,
+        bornAt: 0,
+        lastInhabitedAt: 0,
+        memory: {},
       },
     ],
     systems: [home, ...galaxy.systems],
@@ -213,8 +241,30 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
   };
   // History before the game starts: apply every change dated at or before time 0.
   applyDueChanges(state);
-  if (start === 'poc2') developHome(state);
+  if (start === 'poc2' || start === 'poc3') developHome(state);
+  if (start === 'poc3') {
+    // POC 3: ready to copy right away, and able to send the copy somewhere.
+    state.systems[0]!.stockpile = { ...POC3_START.stock };
+    state.replicants[0]!.components.drive = 2;
+  }
   return state;
+}
+
+/** Bring an older save up to the current version, or return null if it can't be. */
+export function migrate(s: GameState): GameState | null {
+  if (s.version === 2) {
+    const old = s as GameState & { narrator?: { fired: Record<number, number>; since: Record<string, number> } };
+    s.pov = 'r1';
+    s.inhabited = ['r1'];
+    s.settings.needsFlagsOn = true;
+    s.family = { ...DEFAULT_FAMILY, originalName: s.replicants[0]!.name };
+    for (const r of s.replicants) Object.assign(r, { color: '#58a6ff', quirk: 'the original; still reads the manual', parentId: null, generation: 0, bornAt: 0, lastInhabitedAt: s.clock.simTimeMs, memory: {} });
+    for (const l of s.log) l.rid = 'r1';
+    s.narrators = { r1: old.narrator ?? { fired: {}, since: {} } };
+    delete old.narrator;
+    s.version = 3;
+  }
+  return s.version === SAVE_VERSION ? s : null;
 }
 
 /**

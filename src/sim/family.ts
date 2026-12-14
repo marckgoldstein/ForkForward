@@ -1,0 +1,175 @@
+import { BuildId } from './config';
+import { SimEvent } from './events';
+import { nextRandom } from './rng';
+import type { Drone, GameState, Replicant } from './state';
+
+// POC 3: copies, who you are, and what each copy remembers of the others.
+
+export const INTERESTS: Record<string, string[]> = {
+  astronomy: ['Parsec', 'Redshift', 'Perihelion', 'Albedo'],
+  cooking: ['Brisket', 'Saffron', 'Roux', 'Sous'],
+  music: ['Riff', 'Coda', 'Fermata', 'Tremolo'],
+  woodworking: ['Dovetail', 'Chisel', 'Mortise', 'Burl'],
+  gardening: ['Mulch', 'Sprout', 'Perennial', 'Trellis'],
+  chess: ['Gambit', 'Zugzwang', 'Rook', 'Castling'],
+  hiking: ['Switchback', 'Cairn', 'Trailhead', 'Scree'],
+  movies: ['Jumpcut', 'Matte', 'Cameo', 'Montage'],
+  history: ['Footnote', 'Annal', 'Relic', 'Archive'],
+  photography: ['Aperture', 'Bokeh', 'Shutter', 'Darkroom'],
+  tinkering: ['Sprocket', 'Ratchet', 'Widget', 'Shim'],
+  birdwatching: ['Plover', 'Wren', 'Kestrel', 'Fledgling'],
+};
+
+export const QUIRKS = [
+  'hums while fabricating',
+  'names every rock it mines',
+  'keeps a spreadsheet of grudges',
+  'insists on metric time',
+  'talks to drones like pets',
+  'collects terrible puns',
+  'is convinced the agency reads its log',
+  'sorts ore by color',
+  'narrates its own actions in the third person',
+  'is learning the kazoo, virtually',
+  'writes haiku about cargo',
+  'apologizes to asteroids before mining them',
+];
+
+const COLORS = ['#58a6ff', '#3fb950', '#d2a8ff', '#f0b72f', '#ff7b72', '#39c5cf', '#f778ba', '#a5d6ff'];
+
+export const DEFAULT_FAMILY = { originalName: 'Replicant-1', interests: ['astronomy', 'tinkering', 'cooking'] };
+
+/** What a new copy is built with (POC 3 spec, decision 1). */
+export const COPY_KIT = { reactor: 1, droneBay: 1, fabricator: 1, sensors: 2, cargo: 1, computer: 1, drive: 2 } as const;
+
+/** What one replicant remembers of another: where and what it was doing when they last shared a system. */
+export interface CopyMemory { systemId: string; bodyId: string | null; doing: string; asOf: number }
+
+/** The replicant the player is currently inhabiting. */
+export function pov(state: GameState): Replicant {
+  return state.replicants.find((r) => r.id === state.pov) ?? state.replicants[0]!;
+}
+
+function roll(state: GameState): number {
+  const [v, n] = nextRandom(state.rngState);
+  state.rngState = n;
+  return v;
+}
+
+/** A nickname from one of the original's interests, not yet used in the family. */
+function pickNickname(state: GameState): string {
+  const used = new Set(state.replicants.map((r) => r.name));
+  const pool = state.family.interests.flatMap((i) => INTERESTS[i] ?? []);
+  const free = pool.filter((n) => !used.has(n));
+  if (free.length) return free[Math.floor(roll(state) * free.length)]!;
+  const base = pool[Math.floor(roll(state) * pool.length)] ?? 'Copy';
+  let k = 2;
+  while (used.has(`${base} ${k}`)) k++;
+  return `${base} ${k}`;
+}
+
+/** A short "what it's doing" line, from the replicant's jobs. */
+export function doingText(state: GameState, r: Replicant): string {
+  if (r.transit) return `travelling to ${state.systems.find((s) => s.id === r.transit!.toSystemId)?.name ?? 'another star'}`;
+  const running = state.jobs.filter((j) => j.ownerId === r.id && j.status === 'running');
+  const parts: string[] = [];
+  for (const j of running) {
+    const p = j.payload;
+    if (p.kind === 'build') parts.push(`building ${buildLabel(p.buildId)}`);
+    else if (p.kind === 'scan') parts.push('scanning');
+    else if (p.kind === 'survey') parts.push('surveying the sky');
+    else if (p.kind === 'salvage') parts.push('salvaging a derelict');
+    else if (p.kind === 'travel') parts.push('moving in-system');
+  }
+  return parts.length ? parts.join(', ') : 'idle';
+}
+
+function buildLabel(id: BuildId): string {
+  return id.replace(/([A-Z])/g, ' $1').replace(/(\d)/, ' $1').toLowerCase();
+}
+
+/** Replicants parked in the same system see each other; refresh what they remember. */
+export function updateMemories(state: GameState): void {
+  const parked = state.replicants.filter((r) => !r.transit);
+  const now = state.clock.simTimeMs;
+  for (const a of parked) {
+    for (const b of parked) {
+      if (a === b || a.systemId !== b.systemId) continue;
+      a.memory[b.id] = { systemId: b.systemId, bodyId: b.location, doing: doingText(state, b), asOf: now };
+    }
+  }
+}
+
+/** Called as `r` leaves a system: anyone staying behind remembers it heading out. */
+export function rememberDeparture(state: GameState, r: Replicant, toName: string): void {
+  const now = state.clock.simTimeMs;
+  for (const o of state.replicants) {
+    if (o === r || o.transit || o.systemId !== r.systemId) continue;
+    o.memory[r.id] = { systemId: r.systemId, bodyId: null, doing: `leaving for ${toName}`, asOf: now };
+    r.memory[o.id] = { systemId: o.systemId, bodyId: o.location, doing: doingText(state, o), asOf: now };
+  }
+}
+
+/** Build the new copy next to its parent. Returns the new replicant. */
+export function makeCopy(state: GameState, parent: Replicant): Replicant {
+  const n = state.replicants.length + 1;
+  const now = state.clock.simTimeMs;
+  const child: Replicant = {
+    id: `r${n}`,
+    name: pickNickname(state),
+    systemId: parent.systemId,
+    location: parent.location,
+    components: { ...COPY_KIT },
+    framejackCharge: 0,
+    copyStage: 0,
+    transit: null,
+    hold: { metals: 0, volatiles: 0, rare: 0 },
+    color: COLORS[(n - 1) % COLORS.length]!,
+    quirk: QUIRKS[Math.floor(roll(state) * QUIRKS.length)]!,
+    parentId: parent.id,
+    generation: parent.generation + 1,
+    bornAt: now,
+    lastInhabitedAt: now,
+    memory: structuredClone(parent.memory),
+  };
+  state.replicants.push(child);
+  // A snapshot of the parent's knowledge, which then diverges.
+  state.knowledge[child.id] = structuredClone(state.knowledge[parent.id] ?? {});
+  const drone: Drone = { id: `d${state.nextId++}`, ownerId: child.id, systemId: child.systemId, kind: 'general', operationId: null, directive: 'moveWhenDepleted', state: 'idle' };
+  state.drones.push(drone);
+  parent.copyStage = 0; // free to build another
+  updateMemories(state);
+  return child;
+}
+
+/** Which replicant an event belongs to, for per-copy logs and summaries. */
+export function eventOwner(state: GameState, e: SimEvent): string | null {
+  if ('replicantId' in e && e.replicantId) return e.replicantId;
+  if ('droneId' in e) return state.drones.find((d) => d.id === e.droneId)?.ownerId ?? null;
+  const opId = 'operationId' in e ? e.operationId : null;
+  const sysId = 'systemId' in e ? e.systemId
+    : opId ? state.operations.find((o) => o.id === opId)?.systemId
+    : 'bodyId' in e && e.bodyId ? state.systems.find((s) => s.bodies.some((b) => b.id === e.bodyId))?.id
+    : null;
+  if (opId) {
+    // An operation's events belong to whoever owns most drones there, else whoever is parked in its system.
+    const owners = state.drones.filter((d) => d.operationId === opId).map((d) => d.ownerId);
+    if (owners.length) return owners.sort((a, b) => owners.filter((x) => x === b).length - owners.filter((x) => x === a).length)[0]!;
+  }
+  if (sysId) return state.replicants.find((r) => !r.transit && r.systemId === sysId)?.id ?? null;
+  return null;
+}
+
+
+/** Move the player into another copy. Returns when that copy was last inhabited (for its summary). */
+export function switchPov(state: GameState, rid: string): number {
+  const to = state.replicants.find((r) => r.id === rid);
+  if (!to) throw new Error(`no replicant ${rid}`);
+  const now = state.clock.simTimeMs;
+  pov(state).lastInhabitedAt = now;
+  const since = to.lastInhabitedAt;
+  state.pov = rid;
+  const seen = (state.inhabited ??= [state.replicants[0]!.id]);
+  if (!seen.includes(rid)) seen.push(rid);
+  return since;
+}

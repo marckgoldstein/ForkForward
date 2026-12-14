@@ -4,6 +4,7 @@ import { travelTime } from '../sim/commands';
 import { distanceLy, fuelFor, knowledgeOf, surveyRange, tripTimeMs } from '../sim/galaxy';
 import { cargoCap, fabricatorSpeed } from '../sim/sim';
 import { GameState } from '../sim/state';
+import { INTERESTS, pov } from '../sim/family';
 import { BUILD_NAMES, bodyName, costText } from './text';
 
 // Verbose hover help for every clickable thing. Built at hover time from the element's
@@ -38,17 +39,18 @@ const SCREENS: Record<string, string> = {
   ship: 'Ship: upgrade components (reactor, drone bay, fabricator, sensors, cargo, computer, drive), build drones and the copy.',
   system: 'System: the bodies in the system the ship is in, what you know about their deposits, operations, mining rates, drones and salvage.',
   map: 'Star map: nearby stars, how old your information about each one is, sky surveys and interstellar travel.',
+  family: 'Family: every copy, where it was when you last saw it, its quirk, and the Switch button to become it.',
   log: 'Log: the replicant\'s journal and event history, plus settings, exports and New game.',
 };
 
 function buildTip(state: GameState, id: BuildId): string {
-  const r = state.replicants[0]!;
+  const r = pov(state);
   const time = formatDuration(BUILDS[id].timeMs / fabricatorSpeed(r));
   return `${BUILD_NAMES[id]}: ${BUILD_WHAT[id]}\n\nCost: ${costText(id) || 'free'}, paid when you queue it. Build time: ${time} at your fabricator speed. Uses ${POWER_DRAW.fabricator} ship power while building. One build runs at a time; more wait in the queue.`;
 }
 
 export function tipFor(state: GameState, act: string, arg: string, label: string, disabled: boolean): string | null {
-  const r = state.replicants[0]!;
+  const r = pov(state);
   const [a, b] = arg.split('|');
   let tip: string | null = null;
   switch (act) {
@@ -79,6 +81,7 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
     case 'setting':
       tip = a === 'directivesOn'
         ? 'Keep busy: drones follow their directives and builds queue up while you\'re away. Wait for me: one build at a time, no directives, so nothing happens without you.'
+        : a === 'needsFlagsOn' ? 'Show a flag when another copy has something waiting, even though this copy could not know it. Turn off to play strictly one mind at a time.'
         : 'Turn the framejacking mechanic on or off. Off, charges stop building.';
       break;
     case 'skysurvey':
@@ -104,19 +107,27 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
     }
     case 'select': tip = `Select ${bodyName(state, a)} to see actions for it: travel, scans, operation, reactor, expansion.`; break;
     case 'start':
-      tip = a === 'poc2'
+      tip = a === 'poc3' ? 'POC 3: build copies and switch between them. Each copy sees only what it knows.'
+        : a === 'poc2'
         ? 'POC 2: a developed home system and old sky data. Test exploration: sky surveys, light delay, interstellar trips, a changing galaxy.'
         : 'POC 1: start from nothing with one drone. Test the idle loop toward the first copy (about 40 to 48 hours).';
       break;
     case 'newgame': tip = 'Delete this save and start over. You pick the POC 1 or POC 2 start.'; break;
     case 'export-save': tip = 'Download the full save as a JSON file.'; break;
     case 'export-telemetry': tip = 'Download playtest telemetry (actions, sessions, survey answers, arrivals) as a JSON file to share.'; break;
-    case 'filter': tip = a === 'log' ? 'Show only the replicant\'s journal entries.' : a === 'events' ? 'Show only events (builds, arrivals, power changes).' : 'Show journal entries and events together.'; break;
+    case 'filter': tip = a === 'family' ? 'Every copy\'s journal and events together, each line signed.' : a === 'log' ? 'Show only the replicant\'s journal entries.' : a === 'events' ? 'Show only events (builds, arrivals, power changes).' : 'Show journal entries and events together.'; break;
     case 'survey': tip = 'Rate 1 (no) to 5 (very).'; break;
     case 'survey-submit': tip = 'Send your answers to telemetry. Fill in every question first.'; break;
     case 'survey-skip': tip = 'Skip the survey for this session.'; break;
     case 'dismiss': tip = 'Close the summary and go to the game.'; break;
     case 'toast-close': tip = 'Dismiss this message.'; break;
+    case 'switch': {
+      const to = state.replicants.find((x) => x.id === a);
+      tip = to ? `Switch to ${to.name}: you see what ${to.name} sees, its jobs, its log, its map knowledge. Instant and free. The copy you leave keeps running its queued jobs.` : null;
+      break;
+    }
+    case 'interest': tip = `Copies take nicknames from the original's interests (${a}: ${(INTERESTS[a ?? ''] ?? []).join(', ')}). Pick three.`; break;
+    case 'arrived-close': tip = 'Close the summary and take over this copy.'; break;
   }
   if (!tip) return null;
   if (disabled) tip = `Unavailable now: ${label}.\n\n${tip}`;

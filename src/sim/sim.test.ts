@@ -134,7 +134,8 @@ describe('builds and rules', () => {
     const total = (BUILDS.copyHull.timeMs + BUILDS.copySystems.timeMs + BUILDS.copyImprint.timeMs) / COMPONENTS.fabricator.speed[1];
     expect(advance(s, total - 1).some((e) => e.type === 'copy.finished')).toBe(false);
     const events = advance(s, total);
-    expect(ship(s).copyStage).toBe(3);
+    expect(s.replicants).toHaveLength(2); // the copy exists and the parent can start another
+    expect(ship(s).copyStage).toBe(0);
     expect(events.some((e) => e.type === 'copy.finished')).toBe(true);
   });
 
