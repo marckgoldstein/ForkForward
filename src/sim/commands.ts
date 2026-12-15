@@ -2,7 +2,7 @@ import { BUILDS, BuildId, Cost, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIM
 import { nameOf } from './names';
 import { CopySpec, copySpecExtra, copySpecProblem, rememberDeparture } from './family';
 import { distanceLy, fuelFor, presentDerelict, snapshotAt, tripTimeMs } from './galaxy';
-import { Distance, DroneDirective, GameState, JobPayload, ReportLevel, RequestKind } from './state';
+import { Distance, DroneDirective, GameState, JobPayload, ReportLevel, RequestKind, StandingOrder } from './state';
 import { RECONCILE_TECH_MS, RESEARCH, TECHS, TechId, has, prereqMet, tech } from './research';
 import { requestText, send } from './messages';
 import { RESOURCES, autoCount, autonomyCap, body, cargoCap, manualCount, maxDrones, newId, replicant, returnCargo, system, systemCap } from './sim';
@@ -20,7 +20,9 @@ export type Command =
   | { type: 'reconcile'; replicantId: string; withId: string }
   | { type: 'research'; replicantId: string; techId: TechId }
   | { type: 'reconcileTech'; replicantId: string; techId: TechId }
-  | { type: 'sendMessage'; replicantId: string; to: string; kind: RequestKind | 'share'; systemId?: string; techId?: TechId; techs?: TechId[]; note?: string }
+  | { type: 'sendMessage'; replicantId: string; to: string; kind: RequestKind | 'share'; systemId?: string; techId?: TechId; techs?: TechId[]; note?: string; replyTo?: string; verdict?: 'go' | 'no' }
+  | { type: 'setOrder'; replicantId: string; order: StandingOrder | null }
+  | { type: 'dropPlan'; replicantId: string }
   | { type: 'setReportLevel'; replicantId: string; level: ReportLevel }
   | { type: 'markRead'; messageIds: string[] }
   | { type: 'setStock'; replicantId: string; amounts: Record<Resource, number> };
@@ -54,7 +56,8 @@ function queueJob(state: GameState, ownerId: string, durationMs: number, payload
 
 /** Validate and apply a player command at the current sim time. Costs are paid when a build is queued. */
 export function apply(state: GameState, cmd: Command): Result {
-  const anywhere = cmd.type === 'sendMessage' || cmd.type === 'setReportLevel' || cmd.type === 'setStock';
+  // Messages, settings, standing orders and (POC 5.3) research work between stars too.
+  const anywhere = ['sendMessage', 'setReportLevel', 'setStock', 'setOrder', 'dropPlan', 'research', 'reconcileTech'].includes(cmd.type);
   if (!anywhere && 'replicantId' in cmd && replicant(state, cmd.replicantId).transit) return fail('The ship is between stars');
   switch (cmd.type) {
     case 'survey': {
@@ -75,7 +78,8 @@ export function apply(state: GameState, cmd: Command): Result {
       const r = replicant(state, cmd.replicantId);
       if (r.components.drive < 2) return fail('Needs Drive 2');
       if (cmd.systemId === r.systemId) return fail('Already here');
-      if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind !== 'droneTravel')) return fail('Finish or wait for the current jobs first');
+      // Research and tech Reconciles keep running during the trip (POC 5.3).
+      if (state.jobs.some((j) => j.ownerId === r.id && !['droneTravel', 'deliver', 'research', 'reconcileTech'].includes(j.payload.kind))) return fail('Finish or wait for the current jobs first');
       const from = system(state, r.systemId);
       const to = system(state, cmd.systemId);
       const ly = distanceLy(from, to);
@@ -207,10 +211,11 @@ export function apply(state: GameState, cmd: Command): Result {
       if (has(r, t.id)) return fail('Already known');
       if (!prereqMet(r, t.id)) return fail('Needs the previous tech in this branch first');
       if (state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'research')) return fail('Already researching; one at a time');
-      const sys = system(state, r.systemId);
+      // Between stars, research is paid from the hold (POC 5.3).
+      const stock = r.transit ? r.hold : system(state, r.systemId).stockpile;
       const cost = RESEARCH.rare[t.tier - 1]!;
-      if (sys.stockpile.rare < cost) return fail(`Needs ${cost} rare`);
-      sys.stockpile.rare -= cost;
+      if (stock.rare < cost) return fail(r.transit ? `Needs ${cost} rare in the hold` : `Needs ${cost} rare`);
+      stock.rare -= cost;
       queueJob(state, r.id, RESEARCH.timeMs[t.tier - 1]!, { kind: 'research', techId: t.id });
       return { ok: true };
     }
@@ -233,10 +238,33 @@ export function apply(state: GameState, cmd: Command): Result {
         send(state, r, cmd.to, 'research', `Research package: ${techs.map((t) => tech(t).name).join(', ')}`, `Here is what I know about ${techs.map((t) => tech(t).name).join(', ')}. Reconcile it when you can.${cmd.note ? ` ${cmd.note}` : ''}`, { techs });
         return { ok: true };
       }
+      if (cmd.kind === 'reply') {
+        // Answer a copy's check-in: "Go for it" or "I wouldn't recommend that" (POC 5).
+        const orig = state.messages.find((m) => m.id === cmd.replyTo);
+        if (!orig || orig.request?.kind !== 'checkin' || !cmd.verdict) return fail('Pick a check-in to answer');
+        orig.request.answered = cmd.verdict;
+        orig.read = true;
+        const text = cmd.verdict === 'go' ? 'Go for it.' : "I wouldn't recommend that.";
+        send(state, r, cmd.to, 'request', `Re: ${orig.subject}`, `${text}${cmd.note ? ` ${cmd.note}` : ''}`, { request: { kind: 'reply', replyTo: orig.id, verdict: cmd.verdict } });
+        if (state.goals) state.goals.actedOnMessage = true;
+        return { ok: true };
+      }
+      if (cmd.kind === 'checkin') return fail('Only copies send check-ins');
       if ((cmd.kind === 'research' || cmd.kind === 'sendTech') && !cmd.techId) return fail('Pick a tech');
       if (cmd.kind === 'come' && !cmd.systemId) return fail('Pick a star');
       const { subject, text } = requestText(state, r, cmd.kind, cmd.systemId, cmd.techId, cmd.note);
       send(state, r, cmd.to, cmd.kind === 'note' ? 'chatter' : 'request', subject, text, { request: { kind: cmd.kind, systemId: cmd.systemId, techId: cmd.techId } });
+      return { ok: true };
+    }
+    case 'setOrder': {
+      const r = replicant(state, cmd.replicantId);
+      r.ai.order = cmd.order;
+      return { ok: true };
+    }
+    case 'dropPlan': {
+      const r = replicant(state, cmd.replicantId);
+      r.ai.plan = null;
+      r.ai.checkIn = null;
       return { ok: true };
     }
     case 'setReportLevel': {

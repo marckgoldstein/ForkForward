@@ -1,10 +1,13 @@
 import morphdom from 'morphdom';
+import { ORDER_NAMES, planLabel } from '../sim/ai/goals';
+import { think } from '../sim/ai/think';
+import { DRIVES, DRIVE_NAMES, describeDrives } from '../sim/ai/drives';
 import { AUTO_RATE, UPGRADE_CHAIN, BUILDS, BuildId, COMPONENTS, DRIVE, OP_STORE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
 import { SimEvent } from '../sim/events';
 import { advance, autoCount, autonomyCap, cargoCap, manualCount, operationRate, runningOnAuto, storeTotal, supervised, systemCap, catchUp, fabricatorSpeed, maxDrones, startFramejack } from '../sim/sim';
-import { Components, GameState, Message, MessageType, Replicant, HISTORY_LIMIT, StartKind, StarSystem, migrate, newGame } from '../sim/state';
+import { Components, GameState, Message, MessageType, Replicant, HISTORY_LIMIT, StandingOrder, StartKind, StarSystem, migrate, newGame } from '../sim/state';
 import { BRANCHES, RECONCILE_TECH_MS, RESEARCH, TECHS, TechDef, TechId, has, prereqMet, prerequisite, tech } from '../sim/research';
 import { frontRadiusLy, unread } from '../sim/messages';
 import { COPY_BASE, INTERESTS, copySpecExtra, doingText as doingTextLocal, eventOwner, pov, switchPov } from '../sim/family';
@@ -20,6 +23,7 @@ const SURVEY_AFTER_MS = 2 * 60_000;
 const SURVEY_QUESTIONS = ['Did you know what to do?', 'Did it feel worth checking in?', 'Was it fun or funny?'];
 const POC2_QUESTION = 'Could you tell which information was out of date?';
 const POC3_QUESTIONS = ['Did you always know which copy you were?', 'Could you tell the copies apart?'];
+const POC5_QUESTIONS = ['Did your copies feel like they had minds of their own?', 'Did warping into a copy still feel worth it?', 'Did a copy ever surprise you? (5 = often)'];
 const POC4_QUESTIONS = ['Did the message delay add tension (5) rather than frustration (1)?', 'Did the research choices feel meaningful?', 'Did the animations help you see what was happening?'];
 const TYPE_LABEL: Record<MessageType, string> = { report: 'Report', request: 'Request', research: 'Research', warning: 'Warning', chatter: 'Chatter' };
 interface Compose { to: string; kind: 'note' | 'come' | 'research' | 'sendTech' | 'share'; systemId?: string; techId?: TechId; techs: TechId[]; note: string }
@@ -32,9 +36,9 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null; inboxTab: 'in' | 'out'; inboxFilter: MessageType | 'all'; openMsg: string | null; compose: Compose | null; cheat: boolean; cheatDraft: Record<Resource, string>; wipe: { color: string; at: number } | null }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null; inboxTab: 'in' | 'out'; inboxFilter: MessageType | 'all'; openMsg: string | null; compose: Compose | null; cheat: boolean; cheatDraft: Record<Resource, string>; aiPanel: boolean; wipe: { color: string; at: number } | null }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null, inboxTab: 'in', inboxFilter: 'all', openMsg: null, compose: null, cheat: false, cheatDraft: { metals: '', volatiles: '', rare: '' }, wipe: null });
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null, inboxTab: 'in', inboxFilter: 'all', openMsg: null, compose: null, cheat: false, cheatDraft: { metals: '', volatiles: '', rare: '' }, aiPanel: false, wipe: null });
 
 /** How long a confirmation popup stays up (real ms). */
 const TOAST_MS = 8_000;
@@ -157,7 +161,7 @@ export class App {
     record(this.state, 'command', { ...cmd, ok: res.ok, error: res.ok ? undefined : res.error }, this.now());
     this.afterEvents(advance(this.state, this.state.clock.simTimeMs)); // let queued jobs start right away
     this.toast(res.ok ? this.confirmText(cmd) : `Couldn't do that: ${res.error}.`, res.ok);
-    if (['rename', 'setStock', 'setReportLevel', 'sendMessage', 'markRead'].includes(cmd.type) && this.ui.toast) this.ui.toast.instant = true; // nothing to monitor
+    if (['rename', 'setStock', 'setReportLevel', 'sendMessage', 'markRead', 'setOrder', 'dropPlan'].includes(cmd.type) && this.ui.toast) this.ui.toast.instant = true; // nothing to monitor
     this.save();
     this.render();
   }
@@ -226,6 +230,21 @@ export class App {
         apply(this.state, { type: 'setReportLevel', replicantId: r.id, level: next });
         break;
       }
+      case 'checkin': {
+        const m = this.state.messages.find((x) => x.id === a);
+        if (!m) break;
+        record(this.state, 'checkin.reply', { verdict: b, goal: m.request?.goal }, this.now());
+        return this.run({ type: 'sendMessage', replicantId: this.state.pov, to: m.from, kind: 'reply', replyTo: m.id, verdict: b as 'go' | 'no' });
+      }
+      case 'order': return this.run({ type: 'setOrder', replicantId: this.state.pov, order: (a || null) as StandingOrder | null });
+      case 'drop-plan': return this.run({ type: 'dropPlan', replicantId: this.state.pov });
+      case 'ai-open': this.ui.aiPanel = true; break;
+      case 'ai-close': this.ui.aiPanel = false; break;
+      case 'ai-think': {
+        const r = this.state.replicants.find((x) => x.id === a);
+        if (r && r.id !== this.state.pov) { const ev: SimEvent[] = []; think(this.state, r, ev); this.afterEvents(ev); this.save(); }
+        break;
+      }
       case 'cheat-open': {
         // Snapshot the amounts once: the boxes are a static override, not a live readout.
         const r = pov(this.state);
@@ -269,8 +288,8 @@ export class App {
       }
       case 'directive': return this.run({ type: 'setDirective', droneId: a!, directive: b === 'none' ? null : (b as 'keepMining' | 'moveWhenDepleted') });
       case 'setting': {
-        const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn' | 'instantMessages';
-        this.state.settings[key] = !this.state.settings[key];
+        const key = a as 'directivesOn' | 'framejackingOn' | 'needsFlagsOn' | 'instantMessages' | 'copyAi';
+        this.state.settings[key] = key === 'copyAi' ? this.state.settings.copyAi === false : !this.state.settings[key];
         record(this.state, 'setting', { [key]: this.state.settings[key] }, this.now());
         this.save();
         break;
@@ -299,7 +318,7 @@ export class App {
       case 'salvage': return this.run({ type: 'salvage', replicantId: this.state.pov });
       case 'jump': return this.run({ type: 'jump', replicantId: this.state.pov, systemId: a! });
       case 'start': {
-        if (a === 'poc3' || a === 'poc4') {
+        if (a === 'poc3' || a === 'poc4' || a === 'poc5') {
           const name = (this.root.querySelector('#orig-name') as HTMLInputElement | null)?.value.trim() || 'Replicant-1';
           if (this.ui.interests.length !== 3) { this.toast('Pick three interests first.', false); break; }
           this.startNew(a as StartKind, { originalName: name.slice(0, 24), interests: [...this.ui.interests] });
@@ -451,6 +470,8 @@ export class App {
       case 'setReportLevel': return `Report level set to ${cmd.level}.`;
       case 'markRead': return 'Marked read.';
       case 'setStock': return 'Resources set (admin cheat sheet).';
+      case 'setOrder': return cmd.order ? `Standing order set: ${ORDER_NAMES[cmd.order] ?? cmd.order}. ${pov(s).name} will lean that way when you are elsewhere.` : 'Standing order cleared. This copy follows its own drives again.';
+      case 'dropPlan': return 'Plan dropped. This copy will choose a new one when you leave.';
       case 'setDirective': return cmd.directive === null ? `Drone ${cmd.droneId} is now hand-steered: it mines only while a ship orbits its body.` : `Drone ${cmd.droneId} is on a directive: it works on its own and will ${cmd.directive === 'keepMining' ? 'stay put when its rock runs out' : 'move to another operation when its rock runs out'}.`;
     }
   }
@@ -514,7 +535,7 @@ export class App {
       this.toastView() +
       `<main id="screen-${this.ui.screen}" class="${switched && this.anim() ? 'screen-enter' : ''}">${screens[this.ui.screen]()}</main>` +
       (this.ui.digest ? this.digestView(this.ui.digest) : this.ui.arrived ? this.arrivedView() : '') +
-      this.cheatView() + wipe);
+      this.cheatView() + this.aiPanelView() + wipe);
     this.updateTip();
     void s;
   }
@@ -643,6 +664,12 @@ export class App {
     if (q?.kind === 'come' && q.systemId) acts.push(this.btn(`Plan a trip to ${systemName(s, q.systemId)}`, 'goto-star', q.systemId));
     if (q?.kind === 'research' && q.techId) acts.push(this.btn(has(r, q.techId) ? `Already know ${tech(q.techId).name}` : `Research ${tech(q.techId).name}`, 'research', q.techId, has(r, q.techId)));
     if (q?.kind === 'sendTech' && q.techId) acts.push(this.btn(has(r, q.techId) ? `Send ${tech(q.techId).name}` : `You don't know ${tech(q.techId).name} yet`, 'reply-tech', `${m.from}|${q.techId}`, !has(r, q.techId)));
+    if (q?.kind === 'checkin') {
+      if (q.answered) acts.push(`<span class="quiet">You said: ${q.answered === 'go' ? '"Go for it"' : '"I wouldn\'t recommend that"'}</span>`);
+      else { acts.push(this.btn('Go for it', 'checkin', `${m.id}|go`)); acts.push(this.btn("I wouldn't recommend that", 'checkin', `${m.id}|no`)); }
+      if (q.goal === 'travel' && q.systemId) acts.push(this.btn('See the star', 'goto-star', q.systemId));
+    }
+    if (m.trip) acts.push(this.btn('See the trip on the star map', 'goto-star', m.trip.toSystemId));
     if (m.type === 'warning' && m.systemId) acts.push(this.btn('See it on the star map', 'goto-star', m.systemId));
     if (m.type === 'research') acts.push(this.btn('Open Research to Reconcile', 'screen', 'research'));
     acts.push(this.btn(`Reply to ${s.replicants.find((x) => x.id === m.from)?.name ?? 'sender'}`, 'compose', m.from));
@@ -678,6 +705,7 @@ export class App {
     const waiting = r.shared.filter((t) => !has(r, t));
     return `<h2>Research</h2>
       <p class="quiet">Research is per copy: what ${esc(r.name)} learns, only ${esc(r.name)} knows, until it shares it by message or a Reconcile in the same system. Shared techs need a short Reconcile, in branch order. Salvaging a derelict or deep-scanning a dwarf planet halves the time left on the current research.</p>
+      ${r.transit ? `<p class="goal">Between stars: research and tech Reconciles keep working, paid from the hold (${Math.floor(r.hold.rare)} rare aboard).</p>` : ''}
       ${waiting.length ? `<p class="goal">${waiting.length} shared tech${waiting.length === 1 ? '' : 's'} waiting for a Reconcile.</p>` : ''}
       <table class="research"><tr><th></th>${BRANCHES.map((b) => `<th>${esc(b.name)}</th>`).join('')}</tr>${rows}</table>
       <p class="quiet">"Known by" is what other copies' reports said, with their age.</p>`;
@@ -833,8 +861,8 @@ export class App {
     const tab = (id: Screen, label: string) => `<button class="tab${this.ui.screen === id ? ' on' : ''}" data-act="screen" data-arg="${id}">${label}</button>`;
     return `<header class="${s.framejack && this.anim() ? 'fjon' : ''}" style="${s.framejack ? this.phase(2000) : ''}">
       <div><b style="color:${r.color}">● ${esc(r.name.toUpperCase())}</b>${s.replicants.length > 1 ? ` <span class="quiet">(copy ${s.replicants.indexOf(r) + 1} of ${s.replicants.length})</span>` : ''} · ${esc(where)} · ${formatGameDate(s.clock.simTimeMs)} · Power ${p.used}/${p.total}${fj}</div>
-      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${s.settings.adminTools !== false ? this.btn('Resources', 'cheat-open') + ' ' : ''}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>${runningOnAuto(s, r.systemId).length ? ` <span class="warn">· ${runningOnAuto(s, r.systemId).length} on auto rate (${Math.round(AUTO_RATE * 100)}%)</span>` : ''}`}</div>
-      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${s.replicants.length > 1 || s.start === 'poc4' ? tab('inbox', unread(s, r.id).length ? `Messages (${unread(s, r.id).length})` : 'Messages') : ''}${tab('research', r.shared.some((t) => !has(r, t)) ? 'Research (!)' : 'Research')}${tab('log', 'Log')}</nav>
+      <div>${r.transit ? 'In the hold: ' : ''}${res('metals', 'Metals')} ${res('volatiles', 'Volatiles')} ${res('rare', 'Rare')}${s.settings.adminTools !== false ? this.btn('Resources', 'cheat-open') + ' ' + (s.replicants.length > 1 ? this.btn('AI', 'ai-open') + ' ' : '') : ''}${r.transit ? '' : `<span class="quiet">Mining here: ${this.rateText(this.systemRate()) || 'nothing'} per hour</span>${runningOnAuto(s, r.systemId).length ? ` <span class="warn">· ${runningOnAuto(s, r.systemId).length} on auto rate (${Math.round(AUTO_RATE * 100)}%)</span>` : ''}`}</div>
+      <nav>${tab('bridge', 'Bridge')}${tab('ship', 'Ship')}${tab('system', 'System')}${tab('map', 'Star map')}${tab('family', s.replicants.length > 1 ? `Family (${s.replicants.length})` : 'Family')}${s.replicants.length > 1 || s.start === 'poc4' || s.start === 'poc5' ? tab('inbox', unread(s, r.id).length ? `Messages (${unread(s, r.id).length})` : 'Messages') : ''}${tab('research', r.shared.some((t) => !has(r, t)) ? 'Research (!)' : 'Research')}${tab('log', 'Log')}</nav>
     </header>`;
   }
 
@@ -899,13 +927,19 @@ export class App {
       const tick = (b?: boolean) => (b ? '✓' : '○');
       goal = `<p class="goal">POC 4 goal: ${tick(g.researched)} research a tech · ${tick(g.sharedAbroad)} send it to a copy at another star · ${tick(g.reconciledShared)} have a copy Reconcile a shared tech · ${tick(g.actedOnMessage)} act on a warning or request. ${this.btn('Research', 'screen', 'research')} ${this.btn('Messages', 'screen', 'inbox')}</p>`;
     }
+    if (s.start === 'poc5') {
+      const live = s.replicants.filter((x) => x.id !== r.id).length;
+      goal = `<p class="goal">POC 5: your ${live} other cop${live === 1 ? 'y acts' : 'ies act'} on their own while you are here. Their plans are on the Family screen as you last heard them; check-ins and news arrive in Messages. ${this.btn('Family', 'screen', 'family')} ${this.btn('Messages', 'screen', 'inbox')}</p>`;
+    }
+    const paused = s.settings.copyAi !== false && s.replicants.length > 1 && (r.ai?.plan || r.ai?.side)
+      ? `<p class="paused">While you're here, ${esc(r.name)}'s own plans are paused${r.ai.plan ? `: <b>${esc(planLabel(s, r, r.ai.plan))}</b>` : ''}${r.ai.side ? `${r.ai.plan ? ', and on the side' : ': on the side'} <b>${esc(planLabel(s, r, r.ai.side))}</b>` : ''}. It picks them up when you leave. ${this.btn('Drop its plans', 'drop-plan')}</p>` : '';
     const urgentList = unread(s, r.id).filter((m) => m.type === 'warning');
     const urgent = urgentList.length ? `<div class="urgent${this.fresh(`urgent-${urgentList[0]!.id}`)}">⚠ ${urgentList.length} unread warning${urgentList.length === 1 ? '' : 's'}: ${esc(urgentList[0]!.subject)} ${this.btn('Read', 'screen', 'inbox')}</div>` : '';
     const nUnread = unread(s, r.id).length;
     const inboxLine = s.replicants.length > 1 ? `<p>Messages: ${nUnread ? `<b class="badge${this.fresh(`unread-${nUnread}`)}">${nUnread} unread</b>` : 'none unread'} · ${s.messages.filter((m) => m.from === r.id && m.deliveredAt === undefined).length} in flight ${this.btn('Open', 'screen', 'inbox')}</p>` : '';
     const others = s.settings.needsFlagsOn ? s.replicants.filter((x) => x.id !== r.id && needsYou(s, x).length) : [];
     const flags = others.length ? `<p class="quiet">Other copies have something waiting: ${others.map((x) => this.btn(`● ${x.name}`, 'switch', `${x.id}|flag`)).join(' ')}</p>` : '';
-    return `${urgent}${goal}<h2>Needs you</h2>${this.needsList()}${flags}${inboxLine}${trip}
+    return `${urgent}${goal}${paused}<h2>Needs you</h2>${this.needsList()}${flags}${inboxLine}${trip}
       <h2>Jobs</h2>${this.jobRows()}
       <p>Drones: ${myDrones.length} (hand-steered ${manualCount(s, r)}/${maxDrones(r)}, autonomous ${autoCount(s, r)}/${autonomyCap(r)}), ${mining} mining · Operations here: ${s.operations.filter((o) => o.systemId === r.systemId).length}</p>
       <h2>Recent</h2>${recent ? `<ul class="log">${recent}</ul>` : '<p class="quiet">Nothing yet.</p>'}
@@ -937,7 +971,7 @@ export class App {
 
   private surveyView(): string {
     if (this.ui.surveyDone || this.ui.digest || this.now() - this.sessionStart < SURVEY_AFTER_MS) return '';
-    const qs = this.state.start === 'poc4' ? [...SURVEY_QUESTIONS, ...POC4_QUESTIONS] : this.state.start === 'poc3' ? [...SURVEY_QUESTIONS, ...POC3_QUESTIONS] : this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
+    const qs = this.state.start === 'poc5' ? [...SURVEY_QUESTIONS, ...POC5_QUESTIONS] : this.state.start === 'poc4' ? [...SURVEY_QUESTIONS, ...POC4_QUESTIONS] : this.state.start === 'poc3' ? [...SURVEY_QUESTIONS, ...POC3_QUESTIONS] : this.state.start === 'poc2' ? [...SURVEY_QUESTIONS, POC2_QUESTION] : SURVEY_QUESTIONS;
     const rows = qs.map((q, i) => `<div>${esc(q)} ${[1, 2, 3, 4, 5].map((v) => `<button class="${this.ui.survey[i] === v ? 'on' : ''}" data-act="survey" data-arg="${i}|${v}">${v}</button>`).join('')}</div>`).join('');
     return `<div class="survey"><h3>Quick check-in survey (1 = no, 5 = very)</h3>${rows}
       <textarea id="survey-note" rows="2" placeholder="Anything else? (optional)"></textarea>
@@ -974,7 +1008,48 @@ export class App {
       ? `<p class="quiet">${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Building a copy of yourself needs Fabricator 2. Upgrade the fabricator above to unlock it.</p>`
       : `<p>${this.copyPips(r)} ${kids.length ? `Copies built so far: ${esc(kids.join(', '))}. ` : ''}Next copy: ${stageName}. A new copy gets the spec below, one drone and a copy of what you know.</p>
     <p>${copyNext && r.copyStage + copyQueued < 3 ? this.btn(`Queue ${BUILD_NAMES[(['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!]}`, 'build', (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage + copyQueued]!) : ''}</p>
-    ${this.specPicker()}`}`;
+    ${this.specPicker()}`}
+    ${this.selfView()}`;
+  }
+
+  /** POC 5: who this copy is (only it knows its own drives) and the standing order it follows while you are elsewhere. */
+  private selfView(): string {
+    const s = this.state;
+    const r = pov(s);
+    if (!r.drives) return '';
+    const on = s.settings.copyAi !== false;
+    const orders: [StandingOrder | '', string][] = [['', 'None (own drives)'], ['stay', ORDER_NAMES.stay!], ['explore', ORDER_NAMES.explore!], ['grow', ORDER_NAMES.grow!], ['noCopies', ORDER_NAMES.noCopies!], ['noTravel', ORDER_NAMES.noTravel!], ...BRANCHES.map((b) => [`research:${b.id}` as StandingOrder, ORDER_NAMES[`research:${b.id}`]!] as [StandingOrder, string])];
+    const cur = r.ai?.order ?? '';
+    const btns = orders.map(([o, label]) => `<button class="${cur === o ? 'on' : ''}" data-act="order" data-arg="${o}">${esc(label)}</button>`).join(' ');
+    return `<h2>Who you are</h2>
+      <p>${esc(describeDrives(r.drives))}. <span class="quiet">You know yourself; no other copy can see this, and you can't see theirs.</span></p>
+      <p class="quiet">${DRIVES.map((k) => `${DRIVE_NAMES[k]} ${'●'.repeat(Math.round(r.drives[k]))}${'○'.repeat(3 - Math.round(r.drives[k]))}`).join(' · ')}</p>
+      <h3>Standing order</h3>
+      <p class="quiet">${on ? `When you leave, ${esc(r.name)} runs itself. A standing order is a strong nudge, not a lock: a copy with strong drives may still follow them.` : 'Copies acting on their own is switched off (Log, Settings), so orders have no effect right now.'}</p>
+      <p>${btns}</p>`;
+  }
+
+  /** Admin, testing only: every copy's drives, plans and recent decisions (removed in the full game). */
+  private aiPanelView(): string {
+    if (!this.ui.aiPanel) return '';
+    const s = this.state;
+    const now = s.clock.simTimeMs;
+    const rows = s.replicants.map((r) => {
+      const ai = r.ai;
+      if (!ai || !r.drives) return '';
+      const drv = DRIVES.map((k) => `${DRIVE_NAMES[k].slice(0, 3)} ${r.drives[k].toFixed(1)}`).join(' ');
+      const log = ai.log.slice(-6).reverse().map((d) => `<li><span class="quiet">${formatGameDate(d.at)}</span> ${esc(d.chose)}${d.note ? ` <span class="quiet">(${esc(d.note)})</span>` : ''}${d.top.length ? ` <span class="quiet">· ${d.top.map((t) => `${t.goal}${t.target ? ` ${t.target}` : ''} ${t.score.toFixed(2)}`).join(', ')}</span>` : ''}</li>`).join('');
+      const ci = ai.checkIn ? ` · check-in until ${formatGameDate(ai.checkIn.until)} (${ai.checkIn.replies.length} repl${ai.checkIn.replies.length === 1 ? 'y' : 'ies'})` : '';
+      return `<tr><td style="color:${r.color}"><b>${esc(r.name)}</b>${r.id === s.pov ? ' <span class="quiet">(you)</span>' : ''}<br><span class="quiet">${esc(systemName(s, r.transit ? r.transit.toSystemId : r.systemId))}${r.transit ? ' (in transit)' : ''}</span></td>
+        <td class="quiet">${drv}<br>order: ${ai.order ? esc(ORDER_NAMES[ai.order] ?? ai.order) : 'none'} · done ${ai.done} · failed ${ai.failed}</td>
+        <td>${ai.plan ? esc(planLabel(s, r, ai.plan)) : '<span class="quiet">no plan</span>'}${ai.side ? `<br><span class="quiet">side:</span> ${esc(planLabel(s, r, ai.side))}` : ''}${ci}<br><span class="quiet">next think ${r.id === s.pov ? 'paused (you are here)' : formatDuration(Math.max(0, ai.nextThinkAt - now))}</span> ${r.id === s.pov ? '' : this.btn('Think now', 'ai-think', r.id)}
+        <ul class="ailog">${log}</ul></td></tr>`;
+    }).join('');
+    return `<div class="overlay"><div class="digest aipanel">
+      <h2>Copy AI <span class="quiet">(admin, testing only)</span></h2>
+      <p class="quiet">Every copy's drives, plans and latest decisions with their top scores. Players never see other copies' drives; this panel is for tuning and goes away in the full game.</p>
+      <table><tr><th>Copy</th><th>Drives</th><th>Plan and decisions</th></tr>${rows}</table>
+      <p>${this.btn('Close', 'ai-close')}</p></div></div>`;
   }
 
   /** Three pips for the copy stages: filled when built, shimmering while one builds. */
@@ -1095,7 +1170,9 @@ export class App {
         <p>Interests (${this.ui.interests.length}/3): ${Object.keys(INTERESTS).map((i) => `<button class="${this.ui.interests.includes(i) ? 'on' : ''}" data-act="interest" data-arg="${i}">${i}</button>`).join(' ')}</p>
         ${this.btn('Start with copies', 'start', 'poc3', this.ui.interests.length !== 3)}
         <p><b>POC 4 start: messages and research.</b> The same, plus two more copies already at two other stars. Talk across light-years, research per copy, share techs. Uses the name and interests above.</p>
-        ${this.btn('Start spread across three stars', 'start', 'poc4', this.ui.interests.length !== 3)}</div>
+        ${this.btn('Start spread across three stars', 'start', 'poc4', this.ui.interests.length !== 3)}
+        <p><b>POC 5 start: a family with minds of its own.</b> The POC 4 start, but every copy you are not inhabiting explores, mines, researches, travels and builds more copies on its own, and checks in with you before big moves.</p>
+        ${this.btn('Start a family that acts on its own', 'start', 'poc5', this.ui.interests.length !== 3)}</div>
       <div class="choice"><h3>POC 2 start: exploration</h3><p>The home system is already developed (three powered operations, Fabricator 2, Sensors 2, Cargo 2, four drones) and old sky data hints at a derelict probe out there. Goal: visit three other stars and salvage a derelict.</p>${this.btn('Start at the edge of the system', 'start', 'poc2')}</div>
     </div>`;
   }
@@ -1186,7 +1263,7 @@ export class App {
     const svg = `<svg viewBox="-21 -21 42 42" role="img" aria-label="Star map">
       ${[5, 10, 15, 20].map((ly) => `<circle cx="0" cy="0" r="${ly}" fill="none" stroke="#21262d" stroke-width="0.05"/>`).join('')}
       <circle cx="${pos.x}" cy="${pos.y}" r="${range}" fill="#58a6ff" fill-opacity="0.04" stroke="#58a6ff" stroke-opacity="0.5" stroke-width="0.06" stroke-dasharray="0.4 0.3"/>
-      ${path}${dots}${this.copyMarkers()}${this.lightFronts()}
+      ${path}${this.heardTrips()}${dots}${this.copyMarkers()}${this.lightFronts()}
       ${this.recent((e) => e.type === 'survey.finished' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="${range}" class="sweep" style="--r:${range}px"/>` : ''}
       ${this.recent((e) => e.type === 'message.arrived' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="2" class="ping"/>` : ''}
       ${(() => { const p2 = r.transit ? (() => { const a = s.systems.find((x) => x.id === r.transit!.fromSystemId)!; const b = s.systems.find((x) => x.id === r.transit!.toSystemId)!; const f = Math.min(1, (now + 1000 - r.transit!.departAt) / (r.transit!.arriveAt - r.transit!.departAt)); return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }; })() : pos;
@@ -1202,6 +1279,21 @@ export class App {
       ${this.anim() ? '' : this.outboxText()}
       <div class="mapwrap">${this.anim() ? svg : ''}<div class="starpanel">${this.starPanel()}</div></div>
       ${this.starTable()}`;
+  }
+
+  /** POC 5: trips other copies announced, once the news reached this copy (dotted, in the traveller's color). */
+  private heardTrips(): string {
+    const s = this.state;
+    const now = s.clock.simTimeMs;
+    const seen = new Set<string>();
+    return s.messages.filter((m) => m.to === s.pov && m.deliveredAt !== undefined && m.trip && m.trip.arriveAt > now).reverse().map((m) => {
+      if (seen.has(m.from)) return '';
+      seen.add(m.from);
+      const a = s.systems.find((x) => x.id === m.trip!.fromSystemId)!;
+      const b = s.systems.find((x) => x.id === m.trip!.toSystemId)!;
+      const who = s.replicants.find((x) => x.id === m.from);
+      return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${who?.color ?? '#8b949e'}" stroke-width="0.07" stroke-dasharray="0.15 0.35" stroke-opacity="0.8"/>`;
+    }).join('');
   }
 
   /** Light fronts of this copy's messages still in flight: rings growing at light speed from where each was sent. */
@@ -1269,7 +1361,14 @@ export class App {
       else {
         lines.push(`<p>Trip: ${formatDuration(t)} real time (${(t / YEAR_MS).toFixed(1)} game years) · fuel ${fuel} volatiles${!r.transit && stock < fuel ? ` <span class="warn">(have ${Math.floor(stock)})</span>` : ''}</p>`);
         lines.push(`<p class="quiet">The ship takes what fits in its hold (${cargoCap(r)} of each; half the stockpile at most if another copy stays here) and its idle drones. Operations without a reactor stop when you leave.</p>`);
-        const busy = s.jobs.some((j) => j.payload.kind !== 'droneTravel');
+        // Only this copy's own jobs block a trip; research and tech Reconciles carry on in transit (POC 5.3).
+        const busy = s.jobs.some((j) => j.ownerId === r.id && !['droneTravel', 'deliver', 'research', 'reconcileTech'].includes(j.payload.kind));
+        if (!r.transit) {
+          const sharing = s.replicants.some((o) => o !== r && !o.transit && o.systemId === r.systemId);
+          const rareAboard = Math.min(cargoCap(r), sharing ? Math.floor(this.here().stockpile.rare / 2) : Math.floor(this.here().stockpile.rare));
+          const next = TECHS.filter((t) => !has(r, t.id) && prereqMet(r, t.id)).map((t) => RESEARCH.rare[t.tier - 1]!).sort((x, y) => x - y)[0];
+          lines.push(`<p class="quiet">Research works between stars, paid from the hold: about ${rareAboard} rare would go aboard${next !== undefined ? `; your cheapest next tech needs ${next}${rareAboard < next ? ' <span class="warn">(not enough: gather rare before leaving)</span>' : ''}` : ''}. Research already running keeps going during the trip.</p>`);
+        }
         const why = r.transit ? 'between stars' : busy ? 'finish current jobs first' : stock < fuel ? 'not enough fuel' : '';
         lines.push(this.btn(why ? `Travel: ${why}` : `Travel to ${systemName(s, sys.id)}`, 'jump', sys.id, !!why));
       }
@@ -1310,6 +1409,7 @@ export class App {
          Framejacking: ${this.btn(st.framejackingOn ? 'On' : 'Off', 'setting', 'framejackingOn')}
          Needs flags for other copies: ${this.btn(st.needsFlagsOn ? 'On' : 'Off', 'setting', 'needsFlagsOn')}
          Message delay: ${this.btn(st.instantMessages ? 'Instant (testing)' : 'Light speed', 'setting', 'instantMessages')}
+         Copies act on their own: ${this.btn(st.copyAi !== false ? 'On' : 'Off', 'setting', 'copyAi')}
          Animations: ${this.btn(this.anim() ? 'On' : 'Text only', 'anim-toggle')}</p>
       ${this.state.cheatsUsed ? '<p class="quiet">This save has used the admin resource cheat sheet.</p>' : ''}
       <p class="quiet">Drone idle time so far: ${idlePct}% · Lost to full hold: ${(['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `${Math.round(this.state.stats.lostToCap[k])}${k[0]!.toUpperCase()}`).join(' ')}</p>

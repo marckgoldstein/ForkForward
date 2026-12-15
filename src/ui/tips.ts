@@ -90,6 +90,7 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
         ? 'Testing comparison: messages arrive almost at once instead of at light speed, so you can feel the game with and without the delay. Messages already in flight keep their arrival time.'
         : a === 'directivesOn'
         ? 'Keep busy: drones follow their directives and builds queue up while you\'re away. Wait for me: one build at a time, no directives, so nothing happens without you.'
+        : a === 'copyAi' ? 'POC 5: copies you are not inhabiting explore, mine, research, travel and build copies on their own, and check in before big moves. Off, they only finish what you queued (the POC 3 and 4 behavior).'
         : a === 'needsFlagsOn' ? 'Show a flag when another copy has something waiting, even though this copy could not know it. Turn off to play strictly one mind at a time.'
         : 'Turn the framejacking mechanic on or off. Off, charges stop building.';
       break;
@@ -116,12 +117,14 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
     }
     case 'select': tip = `Select ${bodyName(state, a)} to see actions for it: travel, scans, operation, reactor, expansion.`; break;
     case 'start':
-      tip = a === 'poc3' ? 'POC 3: build copies and switch between them. Each copy sees only what it knows.'
+      tip = a === 'poc5' ? 'POC 5: the POC 4 family of three, but the copies you are not inhabiting act on their own: they mine, research (even between stars), travel, build copies, and check in with you before big moves. Each copy has hidden drives that shape its choices.'
+        : a === 'poc4' ? 'POC 4: a family of three copies at three stars. Test light-lag messages, per-copy research and tech Reconcile. Copies only do what you queue.'
+        : a === 'poc3' ? 'POC 3: build copies and switch between them. Each copy sees only what it knows.'
         : a === 'poc2'
         ? 'POC 2: a developed home system and old sky data. Test exploration: sky surveys, light delay, interstellar trips, a changing galaxy.'
         : 'POC 1: start from nothing with one drone. Test the idle loop toward the first copy (about 40 to 48 hours).';
       break;
-    case 'newgame': tip = 'Delete this save and start over. You pick the POC 1 or POC 2 start.'; break;
+    case 'newgame': tip = 'Delete this save and start over. You pick a POC start (1 to 5).'; break;
     case 'export-save': tip = 'Download the full save as a JSON file.'; break;
     case 'export-telemetry': tip = 'Download playtest telemetry (actions, sessions, survey answers, arrivals) as a JSON file to share.'; break;
     case 'filter': tip = a === 'family' ? 'Every copy\'s journal and events together, each line signed.' : a === 'log' ? 'Show only the replicant\'s journal entries.' : a === 'events' ? 'Show only events (builds, arrivals, power changes).' : 'Show journal entries and events together.'; break;
@@ -180,6 +183,20 @@ export function tipFor(state: GameState, act: string, arg: string, label: string
     case 'cheat-apply': tip = 'Set the resources to the amounts typed, lowered to the cap if needed.'; break;
     case 'cheat-close': tip = 'Close without changing anything.'; break;
     case 'arrived-close': tip = 'Close the summary and take over this copy.'; break;
+    case 'checkin': tip = b === 'go'
+      ? 'Reply "Go for it": the copy weighs your encouragement against its own drives. Your reply travels at light speed, so it only counts if it arrives before the copy decides (its message says roughly when).'
+      : 'Reply "I wouldn\'t recommend that": a copy that values the family\'s opinion will probably drop the idea for a while; a strong-willed one may go ahead anyway. Your reply travels at light speed and only counts if it arrives before the copy decides.'; break;
+    case 'order': tip = !a ? 'No standing order: when you leave, this copy follows its own drives.'
+      : a === 'stay' ? 'Stay and build: while you are elsewhere, this copy strongly prefers mines, reactors, drones and upgrades here, and rarely travels. A nudge, not a lock.'
+      : a === 'explore' ? 'Explore outward: strongly prefers surveys, scans and trips to new stars.'
+      : a === 'grow' ? 'Grow the family: strongly prefers building copies. Past 30 copies, this order is the only way a copy builds another.'
+      : a === 'noCopies' ? 'No copies: this copy almost never builds a copy while you are away.'
+      : a === 'noTravel' ? 'No travel: this copy almost never leaves its star while you are away (it can still answer a "come here" request).'
+      : `Research focus: strongly prefers techs in ${a.slice(9)} while you are away.`; break;
+    case 'drop-plan': tip = 'Throw away the plans this copy had when you arrived. When you leave, it chooses new ones from its drives and standing order.'; break;
+    case 'ai-open': tip = 'Admin testing tool: see every copy\'s drives, plans and recent decisions with their scores. Players never see other copies\' drives; this panel goes away in the full game.'; break;
+    case 'ai-close': tip = 'Close the copy AI panel.'; break;
+    case 'ai-think': tip = 'Testing: make this copy think right now instead of waiting for its next turn (a finished job, a message, or every 13 game weeks).'; break;
   }
   if (!tip) return null;
   if (disabled) tip = `Unavailable now: ${label}.\n\n${tip}`;

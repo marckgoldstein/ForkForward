@@ -79,5 +79,9 @@ export function eventText(state: GameState, e: SimEvent): string | null {
     case 'reconcile.finished': return e.ok ? `Reconcile complete: ${e.names} new names, ${e.stars} newer star reports.` : 'Reconcile interrupted.';
     case 'jump.finished': return `Arrived at ${systemName(state, e.systemId)}.`;
     case 'job.started': return null;
+    case 'ai.plan': return e.status === 'started' ? `New plan: ${e.label}${e.why ? ` (${e.why})` : ''}.` : e.status === 'done' ? `Done: ${e.label}.` : e.status === 'failed' ? `Gave up on: ${e.label}${e.why ? ` (${e.why})` : ''}.` : `Dropped: ${e.label}${e.why ? ` (${e.why})` : ''}.`;
+    case 'ai.checkin': return `Checked in with the family before ${e.goal === 'travel' ? `leaving for ${systemName(state, e.target ?? undefined)}` : 'building a copy'}.`;
+    case 'ai.decided': return e.go ? `Decided to go ahead${e.verdict ? ` (the family said "${e.verdict === 'go' ? 'go for it' : "I wouldn't"}")` : ''}.` : 'Decided against it after hearing from the family.';
+    case 'ai.answered': return `${e.accepted ? 'Accepted' : 'Turned down'} a request (${e.kind === 'come' ? 'come here' : e.kind === 'sendTech' ? 'send a tech' : 'research'}).`;
   }
 }

@@ -4,7 +4,10 @@ import { nextRandom } from './rng';
 import { NAME_POOLS, nameOf } from './names';
 import type { TechId } from './research';
 import { learn } from './galaxy';
+import { freshAi } from './state';
 import type { Components, Drone, GameState, Replicant } from './state';
+import { inheritDrives, rollOriginal } from './ai/drives';
+import { planLabel } from './ai/goals';
 
 // POC 3: copies, who you are, and what each copy remembers of the others.
 
@@ -113,7 +116,9 @@ export function doingText(state: GameState, r: Replicant): string {
     else if (p.kind === 'salvage') parts.push('salvaging a derelict');
     else if (p.kind === 'travel') parts.push('moving in-system');
   }
-  return parts.length ? parts.join(', ') : 'idle';
+  const doing = parts.length ? parts.join(', ') : 'idle';
+  // Copies run by the AI also say what they are working toward (POC 5).
+  return r.id !== state.pov && r.ai?.plan ? `${doing}; plan: ${planLabel(state, r, r.ai.plan)}` : doing;
 }
 
 function buildLabel(id: BuildId): string {
@@ -169,6 +174,8 @@ export function makeCopy(state: GameState, parent: Replicant): Replicant {
     bornAt: now,
     lastInhabitedAt: now,
     memory: structuredClone(parent.memory),
+    drives: inheritDrives(parent.drives ?? rollOriginal(() => roll(state), parent.interest), () => roll(state), nick.interest),
+    ai: freshAi(now),
   };
   state.replicants.push(child);
   // A snapshot of the parent's knowledge, which then diverges.
@@ -205,9 +212,12 @@ export function switchPov(state: GameState, rid: string): number {
   const to = state.replicants.find((r) => r.id === rid);
   if (!to) throw new Error(`no replicant ${rid}`);
   const now = state.clock.simTimeMs;
-  pov(state).lastInhabitedAt = now;
+  const from = pov(state);
+  from.lastInhabitedAt = now;
   const since = to.lastInhabitedAt;
   state.pov = rid;
+  // The copy you leave picks its plan back up at once (POC 5).
+  if (from.ai) from.ai.nextThinkAt = now;
   const seen = (state.inhabited ??= [state.replicants[0]!.id]);
   if (!seen.includes(rid)) seen.push(rid);
   return since;

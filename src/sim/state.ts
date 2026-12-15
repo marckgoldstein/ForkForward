@@ -4,9 +4,10 @@ import { bodyClass, defaultBodyNames } from './names';
 import { applyDueChanges, generateGalaxy, skySurvey, StarKnowledge, Derelict, GalaxyChange, StarType } from './galaxy';
 import { SimEvent } from './events';
 import { nextRandom } from './rng';
-import type { TechId } from './research';
+import type { Branch, TechId } from './research';
+import { Drives, rollOriginal, inheritDrives } from './ai/drives';
 
-export const SAVE_VERSION = 6;
+export const SAVE_VERSION = 7;
 export const HISTORY_LIMIT = 300;
 
 export type Distance = 'near' | 'mid' | 'far' | 'veryFar';
@@ -89,11 +90,49 @@ export interface Replicant {
   /** Which events this copy reports to the others automatically. */
   reportLevel: ReportLevel;
   lastReportAt?: number;
+  /** POC 5: personality (hidden from other copies) and the AI that runs this copy while you are elsewhere. */
+  drives: Drives;
+  ai: AiState;
+}
+
+/** POC 5 goals a copy can pursue on its own. */
+export type GoalKind =
+  | 'survey' | 'scan' | 'operation' | 'reactor' | 'expand' | 'drone' | 'upgrade' | 'research'
+  | 'reconcile' | 'travel' | 'copy' | 'answer';
+export type StandingOrder = 'stay' | 'explore' | 'grow' | 'noCopies' | 'noTravel' | `research:${Branch}`;
+export interface AiPlan { goal: GoalKind; target?: string; why: string; startedAt: number; waiting?: string; waitSince?: number; fails: number; viaRequest?: string; issued?: boolean; cleared?: boolean }
+export interface AiDecision { at: number; chose: string; top: { goal: string; target?: string; score: number }[]; note?: string }
+/** A big move announced to the family, waiting for replies until `until`. */
+export interface CheckIn { goal: 'copy' | 'travel'; target?: string; sentAt: number; until: number; replies: { from: string; verdict: 'go' | 'no' }[] }
+export interface AiState {
+  plan: AiPlan | null;
+  /** A second, smaller plan that runs alongside: a different kind of work that doesn't need the ship elsewhere. */
+  side?: AiPlan | null;
+  nextThinkAt: number;
+  order: StandingOrder | null;
+  lastBigAt: number;
+  log: AiDecision[];
+  checkIn: CheckIn | null;
+  /** goal|target keys blocked until a sim time (after a failure, or a move the copy talked itself out of). */
+  blocked: Record<string, number>;
+  /** When this copy last surveyed the sky from each system. */
+  surveyed: Record<string, number>;
+  done: number;
+  failed: number;
+  lastThinkAt?: number;
+  /** Copy plans dropped in a row for want of resources; at 8 the copy looks for a better star. */
+  copyWaits?: number;
+  /** Trips dropped in a row while gathering supplies to take along; at 3 the copy leaves with what there is. */
+  kitWaits?: number;
+}
+
+export function freshAi(now = 0): AiState {
+  return { plan: null, nextThinkAt: now, order: null, lastBigAt: -Infinity, log: [], checkIn: null, blocked: {}, surveyed: {}, done: 0, failed: 0 };
 }
 
 export type ReportLevel = 'all' | 'important' | 'off';
 export type MessageType = 'report' | 'request' | 'research' | 'warning' | 'chatter';
-export type RequestKind = 'come' | 'research' | 'sendTech' | 'note';
+export type RequestKind = 'come' | 'research' | 'sendTech' | 'note' | 'checkin' | 'reply';
 export interface Message {
   id: string;
   from: string;
@@ -106,11 +145,17 @@ export interface Message {
   arriveAt: number;
   deliveredAt?: number;
   read?: boolean;
+  /** The recipient's whereabouts the arrival time was solved for (re-solved only when that changes). */
+  solvedFor?: string;
+  /** A copy's AI has acted on this request or reply. */
+  handled?: boolean;
   subject: string;
   text: string;
   /** Report contents, request details, shared techs, warning star. */
   report?: { systemId: string; bodyId: string | null; doing: string; techs: TechId[]; knowledge: Record<string, StarKnowledge>; names: Record<string, GivenName> };
-  request?: { kind: RequestKind; systemId?: string; techId?: TechId };
+  request?: { kind: RequestKind; systemId?: string; techId?: TechId; goal?: 'copy' | 'travel'; replyTo?: string; verdict?: 'go' | 'no'; answered?: 'go' | 'no' };
+  /** An announced trip: shown on the star map once the news reaches you. */
+  trip?: { fromSystemId: string; toSystemId: string; arriveAt: number };
   techs?: TechId[];
   systemId?: string;
 }
@@ -167,7 +212,7 @@ export interface Job {
   payload: JobPayload;
 }
 
-export type StartKind = 'poc1' | 'poc2' | 'poc3' | 'poc4';
+export type StartKind = 'poc1' | 'poc2' | 'poc3' | 'poc4' | 'poc5';
 export interface Family { originalName: string; interests: string[] }
 
 export interface GameState {
@@ -181,7 +226,7 @@ export interface GameState {
   seed: number;
   rngState: number;
   clock: { startedAtReal: number; simTimeMs: number; lastSeenReal: number };
-  settings: { directivesOn: boolean; framejackingOn: boolean; needsFlagsOn?: boolean; animations?: boolean; instantMessages?: boolean; adminTools?: boolean };
+  settings: { directivesOn: boolean; framejackingOn: boolean; needsFlagsOn?: boolean; animations?: boolean; instantMessages?: boolean; adminTools?: boolean; copyAi?: boolean };
   /** POC 4: every message sent, in flight or delivered (delivered ones are pruned). */
   messages: Message[];
   /** Set once the admin resource cheat sheet was used (to tell test runs from pacing runs). */
@@ -269,7 +314,8 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
     seed,
     rngState: rng,
     clock: { startedAtReal: nowReal, simTimeMs: 0, lastSeenReal: nowReal },
-    settings: { directivesOn: true, framejackingOn: true, needsFlagsOn: true },
+    // POC 5: copies act on their own only in the POC 5 start (older starts keep their tested behaviour).
+    settings: { directivesOn: true, framejackingOn: true, needsFlagsOn: true, copyAi: start === 'poc5' },
     replicants: [
       {
         id: 'r1',
@@ -293,6 +339,8 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
         techs: [],
         shared: [],
         reportLevel: 'important',
+        drives: rollOriginal(roll, family.interests[0] ?? 'astronomy'),
+        ai: freshAi(),
       },
     ],
     systems: [home, ...galaxy.systems],
@@ -311,16 +359,16 @@ export function newGame(seed: number, nowReal: number, start: StartKind = 'poc1'
   };
   // History before the game starts: apply every change dated at or before time 0.
   applyDueChanges(state);
-  if (start === 'poc2' || start === 'poc3' || start === 'poc4') developHome(state);
-  if (start === 'poc3' || start === 'poc4') {
+  if (start === 'poc2' || start === 'poc3' || start === 'poc4' || start === 'poc5') developHome(state);
+  if (start === 'poc3' || start === 'poc4' || start === 'poc5') {
     // POC 3: ready to copy right away, and able to send the copy somewhere.
     state.systems[0]!.stockpile = { ...POC3_START.stock };
     state.replicants[0]!.components.drive = 2;
   }
-  if (start === 'poc4') {
+  if (start === 'poc4' || start === 'poc5') {
     setupPoc4(state, { metals: 600, volatiles: 400, rare: 60 });
     state.settings.needsFlagsOn = false; // messages carry that news now (decision 8)
-    state.goals = {};
+    if (start === 'poc4') state.goals = {};
   }
   return state;
 }
@@ -355,6 +403,18 @@ export function migrate(s: GameState): GameState | null {
     s.messages ??= [];
     for (const r of s.replicants) { r.techs ??= []; r.shared ??= []; r.reportLevel ??= 'important'; }
     s.version = 6;
+  }
+  if (s.version === 6) {
+    // POC 5: drives and the copy AI. Existing copies roll drives from their nickname interest.
+    let seed = (s.rngState ^ 0x5bd1e995) >>> 0;
+    const roll = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+    for (const r of s.replicants) {
+      const parent = s.replicants.find((x) => x.id === r.parentId);
+      r.drives ??= parent?.drives ? inheritDrives(parent.drives, roll, r.interest) : rollOriginal(roll, r.interest);
+      r.ai ??= freshAi(s.clock.simTimeMs);
+    }
+    s.settings.copyAi ??= false; // an older game keeps passive copies until the setting is switched on
+    s.version = 7;
   }
   return s.version === SAVE_VERSION ? s : null;
 }

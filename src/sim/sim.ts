@@ -16,6 +16,7 @@ import {
 } from './config';
 import { autoName, makeCopy, pov, reconcile, updateMemories } from './family';
 import { nameOf } from './names';
+import { nextThink, thinkDue, wake } from './ai/think';
 import { deliverDue, maybeChatter, nextArrival, periodicReports, report, warn } from './messages';
 import { has, tech } from './research';
 import { applyDueChanges, differences, knowledgeOf, learn, nextChangeTime, skySurvey, snapshotAt, StarKnowledge } from './galaxy';
@@ -379,6 +380,7 @@ function finish(state: GameState, job: Job, events: SimEvent[]): void {
   switch (p.kind) {
     case 'survey': {
       const res = skySurvey(state, r);
+      if (r.ai) r.ai.surveyed[r.systemId] = t;
       events.push({ time: t, type: 'survey.finished', replicantId: r.id, ...res });
       for (const c of res.changes) warn(state, r, c.systemId, `New light from ${nameOf(state, c.systemId, r.id)} (${c.ageYears.toFixed(1)} years old): ${c.notes.join(', ')}.`, 'unknown activity in that system');
       break;
@@ -556,7 +558,11 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
   const events: SimEvent[] = [];
   for (let guard = 0; guard < 100_000; guard++) {
     applyDueChanges(state);
+    const before = events.length;
     deliverDue(state, events);
+    // Requests, replies and warnings make the recipient think soon (POC 5).
+    for (const e of events.slice(before)) if (e.type === 'message.arrived' && (e.messageType === 'request' || e.messageType === 'research')) { const to = state.replicants.find((x) => x.id === e.replicantId); if (to) wake(state, to); }
+    thinkDue(state, events);
     const reportDue = periodicReports(state);
     collectAndDeliver(state, events);
     startQueued(state, events);
@@ -567,13 +573,16 @@ export function advance(state: GameState, toSimMs: number): SimEvent[] {
     const dry = state.clock.simTimeMs + timeToDepletion(state);
     // So is a change in the galaxy's timeline (a belt stripped changes mining rates).
     const msgNext = Math.max(state.clock.simTimeMs, Math.min(nextArrival(state), reportDue));
-    const segEnd = Math.min(next, dry, toSimMs, Math.max(state.clock.simTimeMs, nextChangeTime(state)), msgNext);
+    const thinkNext = Math.max(state.clock.simTimeMs + 1, nextThink(state));
+    const segEnd = Math.min(next, dry, toSimMs, Math.max(state.clock.simTimeMs, nextChangeTime(state)), msgNext, thinkNext);
     mine(state, segEnd - state.clock.simTimeMs, events);
     state.clock.simTimeMs = segEnd;
     if (segEnd >= toSimMs && next > toSimMs) break;
     if (next > segEnd) continue;
     for (const job of running.filter((j) => j.endsAt <= segEnd).sort((a, b) => a.endsAt - b.endsAt || a.id.localeCompare(b.id))) {
       finish(state, job, events);
+      const owner = state.replicants.find((x) => x.id === job.ownerId);
+      if (owner) wake(state, owner);
     }
     if (state.replicants.length > 1) updateMemories(state);
   }

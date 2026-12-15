@@ -21,9 +21,12 @@ function buildCopy(s: GameState, rid: string): void {
   for (let i = 0; i < 40 && s.replicants.length === before; i++) narrate(s, advance(s, s.clock.simTimeMs + HOUR));
 }
 
+/** These tests check POC 3 behaviour, so the POC 5 copy AI stays off. */
+const passive = <T extends { settings: { copyAi?: boolean } }>(s: T): T => { s.settings.copyAi = false; return s; };
+
 describe('POC 3 copies', () => {
   it('finishing the imprint makes a new copy with the kit, a nickname from the interests, a quirk and its own log', () => {
-    const s = newGame(21, 0, 'poc3', family);
+    const s = passive(newGame(21, 0, 'poc3', family));
     expect(pov(s).name).toBe('Hal');
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
@@ -38,7 +41,7 @@ describe('POC 3 copies', () => {
   });
 
   it('switching changes whose view you have and leaves the other copy running', () => {
-    const s = newGame(22, 0, 'poc3', family);
+    const s = passive(newGame(22, 0, 'poc3', family));
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
     ok(s, { type: 'queueBuild', replicantId: 'r1', buildId: 'reactor2' });
@@ -51,7 +54,7 @@ describe('POC 3 copies', () => {
   });
 
   it('a copy remembers another as it last saw it, with its age', () => {
-    const s = newGame(23, 0, 'poc3', family);
+    const s = passive(newGame(23, 0, 'poc3', family));
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
     const home = s.systems[0]!;
@@ -70,7 +73,7 @@ describe('POC 3 copies', () => {
   });
 
   it('events belong to the copy that caused them', () => {
-    const s = newGame(24, 0, 'poc3', family);
+    const s = passive(newGame(24, 0, 'poc3', family));
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
     ok(s, { type: 'survey', replicantId: child.id });
@@ -79,7 +82,7 @@ describe('POC 3 copies', () => {
   });
 
   it('builds a copy at a chosen spec up to parity, paying a quarter of each upgrade by component', () => {
-    const s = newGame(26, 0, 'poc3', family);
+    const s = passive(newGame(26, 0, 'poc3', family));
     const parent = s.replicants[0]!; // Fabricator 2, Sensors 2, Cargo 2, Drone bay 2, Drive 2
     const spec = { ...parent.components };
     const extra = copySpecExtra(spec);
@@ -99,7 +102,7 @@ describe('POC 3 copies', () => {
   });
 
   it('a copy can build its own copy once it has Fabricator 2', () => {
-    const s = newGame(25, 0, 'poc3', family);
+    const s = passive(newGame(25, 0, 'poc3', family));
     buildCopy(s, 'r1');
     const child = s.replicants[1]!;
     expect(apply(s, { type: 'queueBuild', replicantId: child.id, buildId: 'copyHull' }).ok).toBe(false);

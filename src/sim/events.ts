@@ -25,5 +25,9 @@ export type SimEvent = { time: number } & (
   | { type: 'delivery.arrived'; operationId: string; droneId: string; got: Record<Resource, number> }
   | { type: 'name.given'; replicantId: string; targetId: string; name: string }
   | { type: 'reconcile.finished'; replicantId: string; withId: string; ok: boolean; names: number; stars: number; theirNames: number }
+  | { type: 'ai.plan'; replicantId: string; goal: string; target: string | null; status: 'started' | 'done' | 'failed' | 'dropped'; label: string; why: string | null }
+  | { type: 'ai.checkin'; replicantId: string; goal: string; target: string | null; waitMs: number }
+  | { type: 'ai.decided'; replicantId: string; goal: string; target: string | null; go: boolean; verdict: 'go' | 'no' | null }
+  | { type: 'ai.answered'; replicantId: string; kind: string; accepted: boolean }
   | { type: 'jump.finished'; replicantId?: string; systemId: string; ageYears: number | null; notes: string[]; wrong: boolean }
 );

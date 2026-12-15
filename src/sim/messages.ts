@@ -106,12 +106,17 @@ export function requestText(state: GameState, from: Replicant, kind: RequestKind
     case 'research': return { subject: `Request: research ${tech(techId!).name}`, text: `Could you research ${tech(techId!).name}? ${note ?? ''}`.trim() };
     case 'sendTech': return { subject: `Request: send ${tech(techId!).name}`, text: `If you know ${tech(techId!).name}, please send it my way. ${note ?? ''}`.trim() };
     case 'note': return { subject: 'Note', text: note || '(empty note)' };
+    case 'checkin': return { subject: 'Check-in', text: note ?? '' };
+    case 'reply': return { subject: 'Reply', text: note ?? '' };
   }
 }
 
 /** Deliver what has arrived by now, in arrival order. */
 export function deliverDue(state: GameState, events: SimEvent[]): void {
   const now = state.clock.simTimeMs;
+  let any = false;
+  for (const m of state.messages) if (m.deliveredAt === undefined && m.arriveAt <= now) { any = true; break; }
+  if (!any) return;
   const due = state.messages.filter((m) => m.deliveredAt === undefined && m.arriveAt <= now).sort((a, b) => a.arriveAt - b.arriveAt);
   for (const m of due) {
     m.deliveredAt = m.arriveAt;
@@ -150,7 +155,9 @@ export function nextArrival(state: GameState): number {
   for (const m of state.messages) {
     if (m.deliveredAt !== undefined) continue;
     const to = state.replicants.find((r) => r.id === m.to);
-    if (to?.transit || m.arriveAt === 0) m.arriveAt = solveArrival(state, m);
+    // A recipient's path only changes when it starts or ends a trip, so solve once per path.
+    const where = to ? `${to.systemId}|${to.transit?.departAt ?? ''}|${state.settings.instantMessages ? 1 : 0}` : '';
+    if (m.arriveAt === 0 || (to?.transit && m.solvedFor !== where)) { m.arriveAt = solveArrival(state, m); m.solvedFor = where; }
     best = Math.min(best, m.arriveAt);
   }
   return best;

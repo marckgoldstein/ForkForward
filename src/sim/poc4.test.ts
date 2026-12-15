@@ -12,7 +12,8 @@ const ok = (s: GameState, cmd: Parameters<typeof apply>[1]) => {
   if (!res.ok) throw new Error(res.error);
 };
 const fam = { originalName: 'Hal', interests: ['chess', 'music', 'hiking'] };
-const start = () => newGame(11, 0, 'poc4', fam);
+/** POC 4 behaviour: the POC 5 copy AI stays off. */
+const start = () => { const s = newGame(11, 0, 'poc4', fam); s.settings.copyAi = false; return s; };
 const sysOf = (s: GameState, id: string) => s.systems.find((x) => x.id === id)!;
 
 describe('POC 4 start', () => {
@@ -131,7 +132,7 @@ describe('admin and saves', () => {
     delete (s as Partial<GameState>).messages;
     for (const r of s.replicants) { delete (r as Partial<typeof r>).techs; delete (r as Partial<typeof r>).shared; }
     const m = migrate(s)!;
-    expect(m.version).toBe(6);
+    expect(m.version).toBe(7);
     expect(m.messages).toEqual([]);
     expect(m.replicants[0]!.techs).toEqual([]);
   });
