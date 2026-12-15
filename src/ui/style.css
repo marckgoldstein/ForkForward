@@ -14,7 +14,7 @@ td.num, th.num { text-align: right; }
 tr[data-act] { cursor: pointer; }
 tr[data-act]:hover { background: #161b22; }
 tr.sel { background: #1f2937; }
-button { font: inherit; background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 1px 8px; margin: 2px 2px 2px 0; cursor: pointer; }
+button { font: inherit; background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; min-height: 28px; margin: 2px 3px 2px 0; cursor: pointer; touch-action: manipulation; }
 button:hover:not([disabled]) { border-color: #58a6ff; color: #e6edf3; }
 button[disabled] { opacity: 0.45; cursor: default; }
 button.tab.on { border-color: #58a6ff; color: #58a6ff; }
@@ -43,14 +43,14 @@ textarea { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid
 .start .choice { border: 1px solid #30363d; border-radius: 6px; padding: 8px 16px 12px; margin: 12px 0; }
 .toast { position: fixed; bottom: 16px; right: 16px; max-width: 460px; padding: 8px 12px; border-radius: 6px; background: #0f2a1a; border: 1px solid #3fb950; color: #e6edf3; box-shadow: 0 4px 16px rgba(0,0,0,.5); z-index: 10; }
 .toast.bad { background: #3d1d1d; border-color: #f85149; }
-.toast button.x { border: none; background: none; color: #8b949e; padding: 0 4px; }
+.toast button.x { border: none; background: none; color: #8b949e; padding: 4px 8px; min-width: 28px; }
 .tip { position: fixed; display: none; max-width: 380px; padding: 8px 10px; background: #161b22; border: 1px solid #58a6ff; border-radius: 6px; color: #e6edf3; font-size: 13px; line-height: 1.45; white-space: pre-line; pointer-events: none; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
 .sign { font-size: 12px; }
 input { font: inherit; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 1px 6px; }
 .choice button.on { border-color: #58a6ff; color: #58a6ff; }
 
 /* ---------- POC 4: messages, research, admin ---------- */
-.corner { position: fixed; top: 10px; right: 12px; z-index: 30; font-size: 12px; opacity: 0.85; }
+.corner { position: fixed; top: 10px; right: 12px; z-index: 30; font-size: 12px; opacity: 0.85; min-height: 28px; }
 .tag { font-size: 11px; padding: 0 5px; border-radius: 3px; border: 1px solid #30363d; }
 .t-report { color: #a5d6ff; } .t-request { color: #f0b72f; } .t-research { color: #d2a8ff; } .t-warning { color: #f85149; border-color: #f85149; } .t-chatter { color: #8b949e; }
 tr.msg { cursor: pointer; } tr.msg:hover { background: #161b22; }
@@ -95,8 +95,8 @@ main.screen-enter { animation: fade-in 150ms ease-out; }
 .enter { animation: slide-in 220ms ease-out both; }
 li.type { animation: type 600ms steps(30, end); }
 .toast { animation: toast-in 200ms ease-out; }
-button { transition: transform 80ms, border-color 120ms; }
-button:active:not([disabled]) { transform: translateY(1px) scale(0.98); }
+button { transition: background 80ms, border-color 120ms; }
+button:active:not([disabled]) { background: #30363d; } /* no shrink: a shrinking button can drop a click at its edge */
 .tip { animation: fade-in 100ms ease-out; }
 .bar div.fill { animation-name: fill; animation-timing-function: linear; animation-fill-mode: forwards; }
 .urgent.enter { animation: slide-in 220ms ease-out, pulse 900ms ease-out 1; }
@@ -132,7 +132,7 @@ svg.sysmap .gauge-bg { fill: #21262d; } svg.sysmap .gauge { fill: #f0b72f; } svg
 svg.sysmap .drone { fill: #c9d1d9; } svg.sysmap .drone.idle { fill: #f85149; } svg.sysmap .drone.cargo { fill: #3fb950; }
 svg.sysmap .route { stroke: #30363d; stroke-dasharray: 3 3; }
 svg.sysmap .derelict { fill: #f0b72f; }
-.fly { transform: translate(var(--x1), var(--y1)); animation: fly 1s linear; }
+.fly { transition: transform 1s linear; }
 .blink { animation: blink 1.6s linear infinite; }
 /* star map */
 .mapwrap svg .front { fill: none; stroke-width: 0.1; animation: front 3s ease-in-out infinite; }

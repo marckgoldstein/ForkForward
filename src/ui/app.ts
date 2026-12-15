@@ -1,3 +1,4 @@
+import morphdom from 'morphdom';
 import { AUTO_RATE, UPGRADE_CHAIN, BUILDS, BuildId, COMPONENTS, DRIVE, OP_STORE, RECONCILE_TIME, Resource, SALVAGE_TIME, SCAN_TIME, SURVEY, YEAR_MS } from '../sim/config';
 import { formatAge, formatDuration, formatGameDate } from '../sim/clock';
 import { apply, Command, travelTime } from '../sim/commands';
@@ -31,9 +32,9 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 interface TimelineItem { time: number; text: string; kind: 'log' | 'event'; rid: string }
 
-interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null; inboxTab: 'in' | 'out'; inboxFilter: MessageType | 'all'; openMsg: string | null; compose: Compose | null; cheat: boolean; wipe: { color: string; at: number } | null }
+interface UiState { screen: Screen; selectedBody: string | null; selectedStar: string | null; digest: Digest | null; flash: string | null; toast: { text: string; ok: boolean; at: number; instant?: boolean } | null; logFilter: LogFilter; survey: Record<number, number>; surveyDone: boolean; chooseStart: boolean; interests: string[]; arrived: { rid: string; since: number } | null; copySpec: Components | null; inboxTab: 'in' | 'out'; inboxFilter: MessageType | 'all'; openMsg: string | null; compose: Compose | null; cheat: boolean; cheatDraft: Record<Resource, string>; wipe: { color: string; at: number } | null }
 
-const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null, inboxTab: 'in', inboxFilter: 'all', openMsg: null, compose: null, cheat: false, wipe: null });
+const freshUi = (): UiState => ({ screen: 'bridge', selectedBody: null, selectedStar: null, digest: null, flash: null, toast: null, logFilter: 'all', survey: {}, surveyDone: false, chooseStart: false, interests: [], arrived: null, copySpec: null, inboxTab: 'in', inboxFilter: 'all', openMsg: null, compose: null, cheat: false, cheatDraft: { metals: '', volatiles: '', rare: '' }, wipe: null });
 
 /** How long a confirmation popup stays up (real ms). */
 const TOAST_MS = 8_000;
@@ -72,15 +73,16 @@ export class App {
     this.tipEl.className = 'tip';
     this.tipEl.setAttribute('role', 'tooltip');
     document.body.appendChild(this.tipEl);
-    document.addEventListener('mousemove', (e) => { this.mouse = { x: e.clientX, y: e.clientY }; this.updateTip(); });
+    document.addEventListener('mousemove', (e) => { if (this.mouse && Math.abs(e.clientX - this.mouse.x) + Math.abs(e.clientY - this.mouse.y) > 3) this.tipHold = false; this.mouse = { x: e.clientX, y: e.clientY }; this.updateTip(); });
     document.addEventListener('mouseleave', () => { this.mouse = null; this.updateTip(); });
     addEventListener('scroll', () => this.updateTip(), { passive: true });
     setInterval(() => {
       this.step();
-      // Don't redraw under the player's cursor while they type in the survey.
+      // Redraws patch the page in place, so typing in a field or holding a button is never interrupted.
       const a = document.activeElement;
       if (document.hidden) return; // nothing to animate in a hidden tab
-      if (!(a instanceof HTMLTextAreaElement || a instanceof HTMLInputElement || a instanceof HTMLSelectElement)) this.render();
+      void a;
+      this.render();
     }, 1000);
     document.addEventListener('keydown', (e) => {
       const t = e.target as HTMLElement;
@@ -90,6 +92,7 @@ export class App {
     root.addEventListener('input', (e) => {
       const t = e.target as HTMLInputElement;
       if (this.ui.compose && t.id === 'c-note') this.ui.compose.note = t.value;
+      if (t.id.startsWith('cheat-')) this.ui.cheatDraft[t.id.slice(6) as Resource] = t.value;
     });
     root.addEventListener('change', (e) => {
       const t = e.target as HTMLSelectElement;
@@ -162,6 +165,9 @@ export class App {
   // ---------- input ----------
 
   private onClick(e: Event): void {
+    // A tooltip left over the content after a click hides what changed; it returns when the mouse moves.
+    this.tipEl.style.display = 'none';
+    this.tipHold = true;
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
     if (!el) return;
     const act = el.dataset.act!;
@@ -220,11 +226,17 @@ export class App {
         apply(this.state, { type: 'setReportLevel', replicantId: r.id, level: next });
         break;
       }
-      case 'cheat-open': this.ui.cheat = true; break;
+      case 'cheat-open': {
+        // Snapshot the amounts once: the boxes are a static override, not a live readout.
+        const r = pov(this.state);
+        const st = r.transit ? r.hold : this.here().stockpile;
+        this.ui.cheatDraft = { metals: String(Math.floor(st.metals)), volatiles: String(Math.floor(st.volatiles)), rare: String(Math.floor(st.rare)) };
+        this.ui.cheat = true; break;
+      }
       case 'cheat-close': this.ui.cheat = false; break;
-      case 'cheat-quick': { const i = this.root.querySelector(`#cheat-${a}`) as HTMLInputElement | null; if (i) i.value = b!; return; }
+      case 'cheat-quick': this.ui.cheatDraft[a as Resource] = b!; break;
       case 'cheat-apply': {
-        const v = (k: string) => Number((this.root.querySelector(`#cheat-${k}`) as HTMLInputElement | null)?.value ?? 0);
+        const v = (k: Resource) => Math.max(0, Number(this.ui.cheatDraft[k]) || 0);
         const amounts = { metals: v('metals'), volatiles: v('volatiles'), rare: v('rare') };
         record(this.state, 'admin.setStock', amounts, this.now());
         this.ui.cheat = false;
@@ -362,7 +374,7 @@ export class App {
     const text = hit && this.root.contains(hit)
       ? tipFor(this.state, hit.dataset.act ?? '', hit.dataset.arg ?? '', (hit.textContent ?? '').trim().replace(/\s+/g, ' '), hit.hasAttribute('disabled'))
       : null;
-    if (!text || !m) { this.tipEl.style.display = 'none'; return; }
+    if (!text || !m || this.tipHold) { this.tipEl.style.display = 'none'; return; }
     if (this.tipEl.textContent !== text) this.tipEl.textContent = text;
     this.tipEl.style.display = 'block';
     const w = this.tipEl.offsetWidth, h = this.tipEl.offsetHeight;
@@ -447,10 +459,11 @@ export class App {
     const t = this.ui.toast;
     if (!t || this.now() - t.at > TOAST_MS) return '';
     const link = t.instant ? '' : t.ok && this.ui.screen !== 'bridge' ? ` ${this.btn('Check the Bridge', 'screen', 'bridge')}` : t.ok ? ' <span class="quiet">Progress is under Jobs below.</span>' : '';
-    return `<div class="toast ${t.ok ? 'ok' : 'bad'}" role="status"><span>${t.ok ? '✓' : '!'} ${esc(t.text)}</span>${link} <button class="x" data-act="toast-close" aria-label="Dismiss">×</button></div>`;
+    return `<div id="toast-${t.at}" class="toast ${t.ok ? 'ok' : 'bad'}" role="status"><span>${t.ok ? '✓' : '!'} ${esc(t.text)}</span>${link} <button class="x" data-act="toast-close" aria-label="Dismiss">×</button></div>`;
   }
 
   private pendingName = '';
+  private tipHold = false;
 
   private toggleAnim(): void {
     this.state.settings.animations = !this.anim();
@@ -490,20 +503,44 @@ export class App {
     const s = this.state;
     const screens: Record<Screen, () => string> = { bridge: () => this.bridge(), ship: () => this.ship(), system: () => this.system(), map: () => this.starMap(), family: () => this.familyView(), inbox: () => this.inbox(), research: () => this.research(), log: () => this.log() };
     document.body.classList.toggle('text-only', !this.anim());
-    if (this.ui.chooseStart) { this.root.innerHTML = this.corner() + `<div class="${this.fresh('start') ? 'enter' : ''}">${this.startChooser()}</div>`; this.updateTip(); return; }
+    if (this.ui.chooseStart) { this.patch(this.corner() + `<div id="start" class="${this.fresh('start') ? 'enter' : ''}">${this.startChooser()}</div>`); this.updateTip(); return; }
     const switched = this.lastScreen !== this.ui.screen;
     this.lastScreen = this.ui.screen;
     const wipe = this.ui.wipe && this.anim() && this.now() - this.ui.wipe.at < 400 ? `<div class="wipe" style="--c:${this.ui.wipe.color}"></div>` : '';
-    this.root.innerHTML =
+    this.patch(
       this.corner() +
       this.topBar() +
       (this.ui.flash ? `<div class="flash">${esc(this.ui.flash)}</div>` : '') +
       this.toastView() +
-      `<main class="${switched && this.anim() ? 'screen-enter' : ''}">${screens[this.ui.screen]()}</main>` +
+      `<main id="screen-${this.ui.screen}" class="${switched && this.anim() ? 'screen-enter' : ''}">${screens[this.ui.screen]()}</main>` +
       (this.ui.digest ? this.digestView(this.ui.digest) : this.ui.arrived ? this.arrivedView() : '') +
-      this.cheatView() + wipe;
+      this.cheatView() + wipe);
     this.updateTip();
     void s;
+  }
+
+  /**
+   * Update the page in place instead of replacing it. Rebuilding every element each second restarted
+   * every CSS animation (the flashing toasts) and swallowed clicks whose press and release straddled a
+   * redraw. Morphing keeps unchanged elements, so animations play once and buttons stay put.
+   */
+  private patch(html: string): void {
+    morphdom(this.root, `<div>${html}</div>`, {
+      childrenOnly: true,
+      onBeforeElUpdated: (from, to) => {
+        if (from.isEqualNode(to)) return false;
+        // A running progress bar animates on its own: leave it alone while it tracks the same job.
+        if (from instanceof HTMLElement && to instanceof HTMLElement && from.dataset.k && from.dataset.k === to.dataset.k) return false;
+        if (from instanceof HTMLSelectElement && from === document.activeElement) return false;
+        if (from instanceof HTMLInputElement || from instanceof HTMLTextAreaElement) {
+          // Keep what the player typed unless the game itself changed the value it shows.
+          const before = from instanceof HTMLTextAreaElement ? from.defaultValue : from.getAttribute('value');
+          const after = to instanceof HTMLTextAreaElement ? to.defaultValue : to.getAttribute('value');
+          if (before === after) (to as HTMLInputElement).value = from.value;
+        }
+        return true;
+      },
+    });
   }
 
   // ---------- POC 4: animation helpers ----------
@@ -524,7 +561,10 @@ export class App {
 
   /** Keeps an endless animation's phase steady across the 1-second redraws. */
   private phase(periodMs: number): string {
-    return `animation-delay:-${this.now() % periodMs}ms`;
+    // Elements now persist between redraws, so looping animations keep their own rhythm. A delay that
+    // changed every second (the old trick for rebuilt elements) would make them jump on each tick.
+    void periodMs;
+    return '';
   }
 
   /** Did an event like this happen in the last few seconds (sim time runs at about real time)? */
@@ -539,7 +579,7 @@ export class App {
   }
 
   /** A progress bar: fills smoothly toward 100% over the remaining time, or [#####-----] in text only. */
-  private bar(pct: number, remainingMs?: number): string {
+  private bar(pct: number, remainingMs?: number, key?: string): string {
     const p = Math.max(0, Math.min(100, pct));
     if (!this.anim()) {
       const n = Math.round(p / 10);
@@ -547,7 +587,8 @@ export class App {
     }
     const moving = remainingMs !== undefined && remainingMs > 0 && remainingMs < 400 * 3_600_000;
     const style = moving ? `width:${p}%;--from:${p}%;animation-duration:${Math.round(remainingMs)}ms` : `width:${p}%`;
-    return `<div class="bar"><div class="${moving ? 'fill' : ''}" style="${style}"></div></div>`;
+    const k = moving && key ? ` data-k="${esc(key)}:${this.state.framejack ? 'fj' : ''}"` : '';
+    return `<div class="bar"><div class="${moving ? 'fill' : ''}"${k} style="${style}"></div></div>`;
   }
 
   private corner(): string {
@@ -575,7 +616,7 @@ export class App {
       const rows = out.map((m) => {
         const done = m.deliveredAt !== undefined;
         const pct = done ? 100 : (100 * (now - m.sentAt)) / Math.max(1, m.arriveAt - m.sentAt);
-        const status = done ? `<span class="quiet">arrived ${formatGameDate(m.deliveredAt!)}</span>` : `${this.bar(pct, m.arriveAt - now)} <span class="quiet">arrives in ${this.remaining(m.arriveAt)}</span>`;
+        const status = done ? `<span class="quiet">arrived ${formatGameDate(m.deliveredAt!)}</span>` : `${this.bar(pct, m.arriveAt - now, `m${m.id}`)} <span class="quiet">arrives in ${this.remaining(m.arriveAt)}</span>`;
         return `<tr><td><span class="tag t-${m.type}">${TYPE_LABEL[m.type]}</span></td><td>${name(m.to)}</td><td>${esc(m.subject)}</td><td class="quiet">${formatGameDate(m.sentAt)}</td><td>${status}</td></tr>`;
       }).join('');
       return `<h2>Messages</h2><p>${tabs}</p><p class="quiet">Messages travel at light speed: one light-year per game year, about 52 real minutes per light-year. They chase a recipient who moves.</p>
@@ -626,7 +667,7 @@ export class App {
       if (known) state = `<span class="ok${this.recent((e) => e.type === 'research.finished' && e.replicantId === r.id && e.techId === t.id) && this.anim() ? ' unlock' : ''}">✓ known</span>`;
       else if (mine) {
         const pct = mine.status === 'running' ? (100 * (now - mine.startsAt)) / Math.max(1, mine.endsAt - mine.startsAt) : 0;
-        state = `${mine.payload.kind === 'research' ? 'Researching' : 'Reconciling'} ${mine.status === 'running' ? `(${this.remaining(mine.endsAt)})` : '(queued)'}${this.bar(pct, mine.status === 'running' ? mine.endsAt - now : undefined)}`;
+        state = `${mine.payload.kind === 'research' ? 'Researching' : 'Reconciling'} ${mine.status === 'running' ? `(${this.remaining(mine.endsAt)})` : '(queued)'}${this.bar(pct, mine.status === 'running' ? mine.endsAt - now : undefined, `j${mine.id}`)}`;
       } else if (shared) state = `<span class="shared${this.anim() ? ' glow' : ''}" style="${this.phase(2400)}">Shared</span> ${this.btn(ready ? `Reconcile (${formatDuration(RECONCILE_TECH_MS)})` : `Reconcile: needs ${tech(prereq!).name}`, 'reconcileTech', t.id, !ready)}`;
       else if (!ready) state = `<span class="quiet">needs ${esc(tech(prereq!).name)}</span>`;
       else state = this.btn(busy ? 'Research: one at a time' : `Research (${formatDuration(RESEARCH.timeMs[t.tier - 1]!)}, ${RESEARCH.rare[t.tier - 1]}R)`, 'research', t.id, busy);
@@ -679,7 +720,7 @@ export class App {
     const st = r.transit ? r.hold : this.here().stockpile;
     const cap = r.transit ? cargoCap(r) : systemCap(s, this.here());
     const rows = (['metals', 'volatiles', 'rare'] as Resource[]).map((k) => `<tr><td>${k}</td><td class="num">${Math.floor(st[k])}</td><td class="num quiet">${cap}</td>
-      <td><input id="cheat-${k}" type="number" min="0" max="${cap}" value="${Math.floor(st[k])}" size="7"/></td>
+      <td><input id="cheat-${k}" type="number" min="0" max="${cap}" value="${esc(this.ui.cheatDraft[k])}" size="7"/></td>
       <td>${this.btn('0', 'cheat-quick', `${k}|0`)} ${this.btn('Half', 'cheat-quick', `${k}|${Math.floor(cap / 2)}`)} ${this.btn('Full', 'cheat-quick', `${k}|${cap}`)}</td></tr>`).join('');
     return `<div class="overlay"><div class="digest cheat">
       <h2>Resource cheat sheet <span class="quiet">(admin, testing only)</span></h2>
@@ -825,7 +866,7 @@ export class App {
       const when = j.status === 'running' ? this.remaining(j.endsAt) : p.kind === 'build' ? `queued (${formatDuration(j.durationMs / fabricatorSpeed(r))})` : 'waiting';
       const skip = j.status === 'running' ? this.btn('Skip', 'skip', j.id) : '';
       const pct = j.status === 'running' ? (100 * (s.clock.simTimeMs - j.startsAt)) / Math.max(1, j.endsAt - j.startsAt) : 0;
-      const bar = j.status === 'running' ? this.bar(pct, j.endsAt - s.clock.simTimeMs) : '';
+      const bar = j.status === 'running' ? this.bar(pct, j.endsAt - s.clock.simTimeMs, `j${j.id}`) : '';
       return `<tr class="${this.fresh(`job-${j.id}`).trim()}"><td>${esc(what)}</td><td class="jobbar">${bar}</td><td class="num">${when}</td><td>${skip}</td></tr>`;
     });
     return `<table><tr><th>Active jobs</th><th>progress</th><th class="num">real time left</th><th class="quiet">testing</th></tr>${rows.join('')}</table>`;
@@ -909,7 +950,7 @@ export class App {
     const chainOf = (next: BuildId | null) => (Object.values(UPGRADE_CHAIN) as readonly (readonly BuildId[])[]).find((l) => next && l.includes(next)) ?? [];
     const row = (name: string, lvl: number, now: string, next: BuildId | null, nextText: string) =>
       `<tr class="${next && this.state.jobs.some((j) => j.ownerId === r.id && j.status === 'running' && j.payload.kind === 'build' && j.payload.buildId === next) && this.anim() ? 'building' : ''}${this.anim() && this.recent((e) => e.type === 'build.finished' && e.replicantId === r.id && (chainOf(next).includes(e.buildId) || (!next && name.length > 0 && BUILD_NAMES[e.buildId].startsWith(name)))) ? ' levelup' : ''}" style="${this.phase(1800)}"><td>${name}</td><td class="num">${lvl}</td><td>${now}</td><td>${next ? nextText : '<span class="quiet">max for POC 1</span>'}</td>
-       <td>${next ? `${costText(next)} · ${formatDuration(BUILDS[next].timeMs / fabricatorSpeed(r))}` : ''}</td><td>${next ? this.btn('Upgrade', 'build', next) : ''}</td></tr>`;
+       <td>${next ? `${costText(next)} · ${formatDuration(BUILDS[next].timeMs / fabricatorSpeed(r))}` : ''}</td><td>${next ? (this.state.jobs.some((j) => j.ownerId === r.id && j.payload.kind === 'build' && chainOf(next).includes(j.payload.buildId)) ? this.btn('Upgrading…', 'build', next, true) : this.btn('Upgrade', 'build', next)) : ''}</td></tr>`;
     const pick = <T>(lvl: number, list: T[]): T | null => list[lvl - 1] ?? null;
     const copyNext: BuildId | null = (['copyHull', 'copySystems', 'copyImprint'] as BuildId[])[r.copyStage] ?? null;
     const copyQueued = this.state.jobs.filter((j) => j.ownerId === r.id && j.payload.kind === 'build' && j.payload.buildId.startsWith('copy')).length;
@@ -953,7 +994,7 @@ export class App {
       const t = r.transit;
       const pct = (100 * (s.clock.simTimeMs - t.departAt)) / (t.arriveAt - t.departAt);
       const field = this.anim() ? `<div class="starfield" style="${this.phase(60000)}"></div>` : '';
-      return `<h2>Between stars</h2>${field}<p>Bound for ${esc(systemName(s, t.toSystemId))}, arriving in ${this.remaining(t.arriveAt)}. Nothing out here but me and the hold.</p>${this.bar(pct, t.arriveAt - s.clock.simTimeMs)}`;
+      return `<h2>Between stars</h2>${field}<p>Bound for ${esc(systemName(s, t.toSystemId))}, arriving in ${this.remaining(t.arriveAt)}. Nothing out here but me and the hold.</p>${this.bar(pct, t.arriveAt - s.clock.simTimeMs, `t${t.departAt}`)}`;
     }
     const sys = this.here();
     const dist = { near: 'near', mid: 'mid', far: 'far', veryFar: 'v. far' };
@@ -1149,7 +1190,7 @@ export class App {
       ${this.recent((e) => e.type === 'survey.finished' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="${range}" class="sweep" style="--r:${range}px"/>` : ''}
       ${this.recent((e) => e.type === 'message.arrived' && e.replicantId === r.id, 3000) ? `<circle cx="${pos.x}" cy="${pos.y}" r="2" class="ping"/>` : ''}
       ${(() => { const p2 = r.transit ? (() => { const a = s.systems.find((x) => x.id === r.transit!.fromSystemId)!; const b = s.systems.find((x) => x.id === r.transit!.toSystemId)!; const f = Math.min(1, (now + 1000 - r.transit!.departAt) / (r.transit!.arriveAt - r.transit!.departAt)); return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }; })() : pos;
-        return `<g class="fly" style="--x0:${pos.x}px;--y0:${pos.y}px;--x1:${p2.x}px;--y1:${p2.y}px"><polygon points="0,-0.7 -0.45,0.35 0.45,0.35" fill="none" stroke="#3fb950" stroke-width="0.12"/></g>`; })()}
+        return `<g class="fly" style="transform:translate(${p2.x}px,${p2.y}px)"><polygon points="0,-0.7 -0.45,0.35 0.45,0.35" fill="none" stroke="#3fb950" stroke-width="0.12"/></g>`; })()}
     </svg>`;
     const surveying = s.jobs.some((j) => j.payload.kind === 'survey');
     const surveyBtn = r.transit ? this.btn('Sky survey: not while between stars', 'skysurvey', '', true)
